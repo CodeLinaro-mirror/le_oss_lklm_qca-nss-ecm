@@ -32,6 +32,8 @@
 #include "ecm_classifier.h"
 #include "ecm_db.h"
 #include "ecm_sdx_stats.h"
+#include "ecm_front_end_types.h"
+#include "ecm_interface.h"
 
 /*
  * Locking of the host_stats database - concurrency control
@@ -70,7 +72,7 @@ DEFINE_SPINLOCK(ecm_sdx_stats_prefix_lock);		/* Protect the lan prefix arrays */
 /*
  * Max per_client message size
  */
-#define ECM_SDX_STATS_PER_CLIENT_MSG_SIZE 128
+#define ECM_SDX_STATS_PER_CLIENT_MSG_SIZE 192
 
 /*
  * Max interface type size
@@ -155,6 +157,7 @@ struct ecm_sdx_stats_info_instance {
  */
 struct ecm_sdx_stats_host_instance {
 	ip_addr_t client_src_addr;		/* host ip address */
+	uint8_t mac_addr[ETH_ALEN];		/* mac address of the host, all-zero if unresolved */
 	uint64_t packet_stat_rx_byte_count;	/* total routed rx_bytes */
 	uint64_t packet_stat_tx_byte_count;	/* total routed tx_bytes */
 	uint64_t prev_stats_rx_byte_cout;	/* prev rx_bytes required for calculation.
@@ -450,6 +453,24 @@ done:
 }
 
 /*
+ * ecm_sdx_stats_resolve_host_mac_addr()
+ *	Resolve the mac address currently associated with a host ip address.
+ *	mac_addr is left as all-zero if it cannot be resolved (e.g. no arp/neighbour entry yet).
+ */
+static void ecm_sdx_stats_resolve_host_mac_addr(ip_addr_t host_ip, uint8_t *mac_addr)
+{
+	bool on_link;
+	ip_addr_t gw_addr;
+	char ip_addr[ECM_IP_ADDR_STR_BUFF_SIZE] = {0};
+
+	memset(mac_addr, 0, ETH_ALEN);
+	if (!ecm_interface_mac_addr_get(host_ip, mac_addr, &on_link, gw_addr, 0)) {
+		ecm_ip_addr_to_string(ip_addr, host_ip);
+		DEBUG_TRACE("Unable to resolve mac address for ip_addr=%s\n", ip_addr);
+	}
+}
+
+/*
  * ecm_sdx_stats_insert_host_stats()
  *	Insert host to classifier db in_case if the host is not already present in db.
  */
@@ -475,6 +496,7 @@ static void ecm_sdx_stats_insert_host_stats(ip_addr_t host_ip, uint64_t host_rx,
 	}
 
 	ECM_IP_ADDR_COPY(packet_list->host_instance.client_src_addr, host_ip);
+	ecm_sdx_stats_resolve_host_mac_addr(host_ip, packet_list->host_instance.mac_addr);
 	packet_list->host_instance.packet_stat_rx_byte_count = host_rx;
 	packet_list->host_instance.packet_stat_tx_byte_count = host_tx;
 	packet_list->host_instance.prev_stats_rx_byte_cout = 0;
@@ -744,8 +766,10 @@ int ecm_sdx_stats_handler_read(void *buffer, size_t *lenp, loff_t *ppos)
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_PER_CLIENT_MSG_SIZE,
 				"\t\t\t<ipv4 "
 				"client_addr=\"%s\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				sip_addr,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			} else {
 				ECM_IP_ADDR_TO_NET_IPV6_ADDR(ip6,
@@ -753,8 +777,10 @@ int ecm_sdx_stats_handler_read(void *buffer, size_t *lenp, loff_t *ppos)
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_PER_CLIENT_MSG_SIZE,
 				"\t\t\t<ipv6 "
 				"client_addr=\"%pI6\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				ip6,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			}
 			bytes += len;
@@ -868,8 +894,10 @@ int ecm_sdx_stats_per_client_handler_read(void *buffer, size_t *lenp, loff_t *pp
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_MSG_SIZE,
 				"\t\t\t<ipv4 "
 				"client_addr=\"%s\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				sip_addr,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			} else {
 				ECM_IP_ADDR_TO_NET_IPV6_ADDR(ip6,
@@ -877,8 +905,10 @@ int ecm_sdx_stats_per_client_handler_read(void *buffer, size_t *lenp, loff_t *pp
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_MSG_SIZE,
 				"\t\t\t<ipv6 "
 				"client_addr=\"%pI6\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				ip6,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			}
 
