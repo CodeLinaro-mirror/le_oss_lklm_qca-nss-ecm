@@ -391,7 +391,7 @@ static void ecm_ipa_ported_ipv4_connection_accelerate(struct ecm_front_end_conne
 	 */
 	if (!ecm_ipa_ipv4_accel_pending_set(feci)) {
 		ecm_ipa_stats_v4_inc(ECM_IPA_STATS_V4_EXCEPTION_PORTED, ECM_IPA_STATS_V4_EXCEPTION_PORTED_ACCEL_NOT_PERMITTED);
-		IPAFEDBG_LOW_RL("%px: Acceleration not permitted: %px skb=%px\n", feci, feci->ci, skb);
+		IPAFEDBG_LOW("%px: Acceleration not permitted: %px skb=%px\n", feci, feci->ci, skb);
 		return;
 	}
 
@@ -405,7 +405,7 @@ static void ecm_ipa_ported_ipv4_connection_accelerate(struct ecm_front_end_conne
 	nim = (struct ipa_ipv4_msg *)kzalloc(sizeof(struct ipa_ipv4_msg), GFP_ATOMIC | __GFP_NOWARN);
 	if (!nim) {
 		ecm_ipa_stats_v4_inc(ECM_IPA_STATS_V4_EXCEPTION_PORTED, ECM_IPA_STATS_V4_EXCEPTION_PORTED_NO_MEM);
-		IPAFEWARN("%px: no memory for ipa ipv4 message structure instance: %px\n", feci, feci->ci);
+		IPAFEERR_RL("%px: no memory for ipa ipv4 message structure instance: %px\n", feci, feci->ci);
 		ecm_ipa_ipv4_accel_pending_clear(feci, ECM_FRONT_END_ACCELERATION_MODE_DECEL);
 		return;
 	}
@@ -1410,10 +1410,11 @@ static void ecm_ipa_ported_ipv4_connection_accelerate(struct ecm_front_end_conne
 	IPAFEDBG_LOW("%px: flags: rule=%x valid=%x src_mac_valid=%x\n",
 			feci,
 			nircm->rule_flags, nircm->valid_flags, nircm->src_mac_rule.mac_valid_flags);
-	IPAFEDBG_LOW("%px: return_pppoe_session_id: %u return_pppoe_remote_mac: %pM\n"
-			" flow_pppoe_session_id: %u flow_pppoe_remote_mac: %pM\n",
+	IPAFEDBG_LOW("%px: return_pppoe_session_id: %u return_pppoe_remote_mac: %pM\n",
 			feci,
-			nircm->pppoe_rule.return_pppoe_session_id, nircm->pppoe_rule.return_pppoe_remote_mac,
+			nircm->pppoe_rule.return_pppoe_session_id, nircm->pppoe_rule.return_pppoe_remote_mac);
+	IPAFEDBG_LOW("%px: flow_pppoe_session_id: %u flow_pppoe_remote_mac: %pM\n",
+			feci,
 			nircm->pppoe_rule.flow_pppoe_session_id, nircm->pppoe_rule.flow_pppoe_remote_mac);
 	IPAFEDBG_LOW("%px: flow_qos_tag: %x (%u) return_qos_tag: %x (%u)\n"
 			" flow_int_pri: %x (%u) return_int_pri: %x (%u)\n",
@@ -1727,7 +1728,7 @@ static bool ecm_ipa_ported_ipv4_connection_decelerate_msg_send(struct ecm_front_
 
 	nim = (struct ipa_ipv4_msg *)kzalloc(sizeof(struct ipa_ipv4_msg), GFP_ATOMIC | __GFP_NOWARN);
 	if (!nim) {
-		IPAFEWARN("%px: no memory for ipa ipv4 message structure instance: %px\n", feci, feci->ci);
+		IPAFEERR_RL("%px: no memory for ipa ipv4 message structure instance: %px\n", feci, feci->ci);
 		return false;
 	}
 
@@ -2425,14 +2426,14 @@ static bool ecm_ipa_ported_ipv4_connection_defunct_callback(void *arg, int *acce
 	 * Check if the connection can be defuncted.
 	 */
 	if (!ecm_front_end_common_connection_defunct_check(feci)) {
-		IPAFEDBG_LOW("%px: conn:%px IPv4 defunct check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
+		IPAFEDBG("%px: conn:%px IPv4 defunct check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
 		*accel_mode = feci->accel_mode;
 		spin_unlock_bh(&feci->lock);
 		return false;
 	}
 
 	if (!ecm_front_end_common_connection_decelerate_accel_mode_check(feci)) {
-		IPAFEDBG_LOW("%px: conn:%px IPv4 defunct decel mode check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
+		IPAFEDBG("%px: conn:%px IPv4 defunct decel mode check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
 		*accel_mode = feci->accel_mode;
 		spin_unlock_bh(&feci->lock);
 		return false;

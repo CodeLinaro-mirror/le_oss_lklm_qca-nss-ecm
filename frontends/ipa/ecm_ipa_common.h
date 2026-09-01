@@ -127,3 +127,9 @@ bool ecm_ipa_feature_check(struct sk_buff *skb, struct ecm_tracker_ip_header *ip
 #ifdef ECM_BRIDGE_VLAN_FILTERING_ENABLE
 bool ecm_ipa_common_vlan_filter_set(struct ecm_db_connection_instance *ci, struct ipa_vlan_filter_rule *vlan_filter_rule, bool is_flow_dir);
 #endif
+
+struct dentry;
+
+void ecm_ipa_common_ipc_log_init(void);
+void ecm_ipa_common_ipc_log_exit(void);
+void ecm_ipa_common_diag_low_debugfs_init(struct dentry *parent);

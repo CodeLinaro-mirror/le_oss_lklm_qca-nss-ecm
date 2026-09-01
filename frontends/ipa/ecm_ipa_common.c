@@ -12,6 +12,9 @@
 #include <net/ipv6.h>
 #include <linux/etherdevice.h>
 #include <net/sch_generic.h>
+#include <linux/uaccess.h>
+#include <linux/fs.h>
+#include <linux/debugfs.h>
 
 /*
  * Debug output levels
@@ -45,11 +48,161 @@
 #include "ecm_ipa_ported_ipv6.h"
 #include "ecm_ipa_stats_v4.h"
 #include "ecm_ipa_stats_v6.h"
+#include "ecm_ipa_log.h"
 
 
 
 
-void *log_buf = NULL, *log_buf_low = NULL;
+void __rcu *log_buf = NULL;
+void __rcu *log_buf_low = NULL;
+
+/*
+ * Backings are the actual ipc_log contexts; the __rcu publics above
+ * are what readers snapshot. All of these, plus ipc_log_refs and the
+ * stored dentry, are guarded by ipc_log_lock.
+ */
+static void *log_buf_backing;
+static void *log_buf_low_backing;
+static struct dentry *log_buf_low_dentry;
+static DEFINE_MUTEX(ipc_log_lock);
+static int ipc_log_refs;
+
+void ecm_ipa_common_ipc_log_init(void)
+{
+	mutex_lock(&ipc_log_lock);
+	if (ipc_log_refs++ > 0) {
+		mutex_unlock(&ipc_log_lock);
+		return;
+	}
+
+	log_buf_backing = ipc_log_context_create(50, "ipa_fe", 0x10000);
+	if (!log_buf_backing)
+		pr_err("ecm_ipa: failed to create IPC IPA FE log, continue...\n");
+	rcu_assign_pointer(log_buf, log_buf_backing);
+	/* log_buf_low_backing lazily allocated on first echo 1 > ipa_fe_low. */
+	mutex_unlock(&ipc_log_lock);
+}
+
+/*
+ * Null publics under mutex, synchronize_rcu to drain in-flight readers,
+ * then destroy. The debugfs file lifetime is tied to the refcount so a
+ * stray write after exit cannot resurrect state with no owner.
+ */
+void ecm_ipa_common_ipc_log_exit(void)
+{
+	void *low_tmp, *main_tmp;
+	struct dentry *dentry_tmp;
+
+	mutex_lock(&ipc_log_lock);
+	if (WARN_ON(ipc_log_refs <= 0)) {
+		mutex_unlock(&ipc_log_lock);
+		return;
+	}
+	if (--ipc_log_refs > 0) {
+		mutex_unlock(&ipc_log_lock);
+		return;
+	}
+
+	rcu_assign_pointer(log_buf_low, NULL);
+	rcu_assign_pointer(log_buf, NULL);
+	main_tmp = log_buf_backing;
+	low_tmp = log_buf_low_backing;
+	dentry_tmp = log_buf_low_dentry;
+	log_buf_backing = NULL;
+	log_buf_low_backing = NULL;
+	log_buf_low_dentry = NULL;
+
+	synchronize_rcu();
+	mutex_unlock(&ipc_log_lock);
+
+	if (dentry_tmp)
+		debugfs_remove(dentry_tmp);
+	if (low_tmp)
+		ipc_log_context_destroy(low_tmp);
+	if (main_tmp)
+		ipc_log_context_destroy(main_tmp);
+}
+
+static ssize_t ecm_ipa_diag_low_enable_read(struct file *file,
+		char __user *ubuf, size_t count, loff_t *ppos)
+{
+	char buf[4];
+	int len;
+
+	len = scnprintf(buf, sizeof(buf), "%d\n",
+			rcu_access_pointer(log_buf_low) ? 1 : 0);
+	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
+}
+
+static ssize_t ecm_ipa_fe_low_write(struct file *file,
+		const char __user *ubuf, size_t count, loff_t *ppos)
+{
+	int option = 0;
+	int ret;
+
+	ret = kstrtoint_from_user(ubuf, count, 0, &option);
+	if (ret)
+		return ret;
+
+	if (option != 0 && option != 1)
+		return -EINVAL;
+
+	mutex_lock(&ipc_log_lock);
+	/*
+	 * Refuse to allocate state when no frontend owns the logging
+	 * lifecycle; otherwise a stray write between exit and the next
+	 * init would create an orphaned context.
+	 */
+	if (ipc_log_refs <= 0) {
+		mutex_unlock(&ipc_log_lock);
+		return -ENODEV;
+	}
+
+	if (option) {
+		if (!log_buf_low_backing) {
+			log_buf_low_backing = ipc_log_context_create(50, "ipa_fe_low", 0x10000);
+			if (!log_buf_low_backing) {
+				pr_err("ecm_ipa: failed to create IPC IPA FE low log\n");
+				mutex_unlock(&ipc_log_lock);
+				return -ENOMEM;
+			}
+		}
+		rcu_assign_pointer(log_buf_low, log_buf_low_backing);
+	} else {
+		rcu_assign_pointer(log_buf_low, NULL);
+	}
+	mutex_unlock(&ipc_log_lock);
+	return count;
+}
+
+static const struct file_operations ecm_ipa_fe_low_fops = {
+	.owner = THIS_MODULE,
+	.read = ecm_ipa_diag_low_enable_read,
+	.write = ecm_ipa_fe_low_write,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
+void ecm_ipa_common_diag_low_debugfs_init(struct dentry *parent)
+{
+	struct dentry *dentry;
+
+	mutex_lock(&ipc_log_lock);
+	if (log_buf_low_dentry) {
+		mutex_unlock(&ipc_log_lock);
+		return;
+	}
+
+	dentry = debugfs_create_file("ipa_fe_low", 0644, parent, NULL,
+			&ecm_ipa_fe_low_fops);
+	if (IS_ERR_OR_NULL(dentry)) {
+		pr_err("ecm_ipa: failed to create ipa_fe_low debugfs file\n");
+		mutex_unlock(&ipc_log_lock);
+		return;
+	}
+	log_buf_low_dentry = dentry;
+	mutex_unlock(&ipc_log_lock);
+}
 
 /*
  * Callback object to support IPA frontend interaction with external code
@@ -108,8 +261,7 @@ bool ecm_ipa_ipv4_is_conn_limit_reached(void)
 	}
 
 	if ((ecm_ipa_ipv4_pending_accel_count + ecm_ipa_ipv4_accelerated_count) >= ipa_be_ipv4_get_max_accel_conn()) {
-		IPAFEDBG("ECM DB connection limit reached with accelerated count:%d, pending accel count:%d, for IPA frontend \
-				new flows cannot be accelerated.\n",
+		IPAFEDBG("ECM DB connection limit reached: accel:%d pending:%d, new flows cannot be accelerated.\n",
 				ecm_ipa_ipv4_accelerated_count, ecm_ipa_ipv4_pending_accel_count);
 		return true;
 	}
@@ -134,8 +286,7 @@ bool ecm_ipa_ipv6_is_conn_limit_reached(void)
 	}
 
 	if ((ecm_ipa_ipv6_pending_accel_count + ecm_ipa_ipv6_accelerated_count) >= ipa_be_ipv6_get_max_accel_conn()) {
-		IPAFEDBG("ECM DB connection limit reached with accelerated count:%d, pending accel count:%d, for IPA frontend \
-				new flows cannot be accelerated.\n",
+		IPAFEDBG("ECM DB connection limit reached: accel:%d pending:%d, new flows cannot be accelerated.\n",
 				ecm_ipa_ipv6_accelerated_count, ecm_ipa_ipv6_pending_accel_count);
 		return true;
 	}
@@ -584,11 +735,13 @@ void ecm_ipa_common_update_rule(struct ecm_front_end_connection_instance *feci, 
 					return;
 				}
 
-				IPAFEDBG_LOW("%px: sawf flow/return mark=0x%08x/0x%08x %pI6c@%u -> %pI6c@%u protocol=%u\n",
+				IPAFEDBG_LOW("%px: sawf flow/return mark=0x%08x/0x%08x protocol=%u\n",
 						feci, update_msg->info.sawf.flow_mark, update_msg->info.sawf.return_mark,
-						update_msg->src_ip, ntohs(update_msg->src_port),
-						update_msg->dest_ip, ntohs(update_msg->dest_port),
 						update_msg->protocol);
+				IPAFEDBG_LOW("%px: sawf %pI6c@%u -> %pI6c@%u\n",
+						feci,
+						update_msg->src_ip, ntohs(update_msg->src_port),
+						update_msg->dest_ip, ntohs(update_msg->dest_port));
 
 				/*
 				 * Get the assigned classifiers and call their update callbacks. If they are interested in this type of

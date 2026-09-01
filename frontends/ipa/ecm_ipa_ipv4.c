@@ -80,6 +80,7 @@
 #include "ecm_front_end_common.h"
 #include "ecm_front_end_ipv4.h"
 #include "ecm_ipa_stats_v4.h"
+#include "ecm_ipa_common.h"
 #include "ecm_ipa_log.h"
 
 #define ECM_IPA_IPV4_PATH "net/ecm/ecm_ipa_ipv4"	/* Default path for sysctl */
@@ -481,7 +482,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	 */
 	elapsed = ecm_db_connection_elapsed_defunct_timer(ci);
 	if (elapsed < 0) {
-		IPAFEDBG("%px: conn serial:%u IPv4 defunct timer expired/invalid %pI4n:%d -> %pI4n:%d - no further sync\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 defunct timer expired/invalid %pI4n:%d -> %pI4n:%d - no further sync\n",
 				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -507,8 +508,8 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 
 	if (from_tx_packet_count || to_tx_packet_count) {
 		/* UL = FROM->TO, DL = TO->FROM; from_/to_ counters swapped on DL-init. */
-		IPAFEDBG_LOW("%px: sync stats %pI4n:%d <-> %pI4n:%d [%s-case]\n",
-				ci,
+		IPAFEDBG_LOW("%px: sync stats serial:%u %pI4n:%d <-> %pI4n:%d [%s-case]\n",
+				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident),
 				ipa_uplink_case ? "UL" : "DL");
@@ -584,7 +585,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 		 * terminated by the ecm.
 		 * NOTE: We take no action here since that is performed by the destroy message ack.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv4 ECM final sync reason:%d %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 ECM final sync reason:%d %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id, sync->reason,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -610,7 +611,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 		/*
 		 * IPA has ended acceleration without instruction from the ECM.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv4 IPA final sync reason:%d cause:%d %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 IPA final sync reason:%d cause:%d %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id, sync->reason, sync->cause,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -630,7 +631,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv4_neigh_get(from_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for %pI4n not found\n", &from_ip_be);
+				IPAFEDBG_LOW("Neighbour entry for %pI4n not found\n", &from_ip_be);
 			} else {
 				if (from_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for %pI4n: %px\n", &from_ip_be, neigh);
@@ -645,7 +646,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv4_neigh_get(to_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for %pI4n not found\n", &to_ip_be);
+				IPAFEDBG_LOW("Neighbour entry for %pI4n not found\n", &to_ip_be);
 			} else {
 				if (to_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for %pI4n: %px\n", &to_ip_be, neigh);
@@ -661,7 +662,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	 * If connection should be re-generated then we need to force a deceleration
 	 */
 	if (unlikely(ecm_db_connection_regeneration_required_peek(ci))) {
-		IPAFEDBG("%px: conn serial:%u IPv4 generation changing - terminating acceleration %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 generation changing - terminating acceleration %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -700,7 +701,7 @@ sync_conntrack:
 	 */
 	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
 	if (!h) {
-		IPAFEWARN("%px: IPA Sync: no conntrack connection\n", sync);
+		IPAFEDBG_LOW("%px: IPA Sync: no conntrack connection\n", sync);
 
 		/*
 		 * conntrack entry is gone but ECM may still have this connection
@@ -713,7 +714,7 @@ sync_conntrack:
 							       ntohs(flow_ident),
 							       ntohs(return_ident_xlate));
 		if (ci) {
-			IPAFEWARN("%px: IPA Sync: defuncting orphaned ECM connection %px"
+			IPAFEDBG("%px: IPA Sync: defuncting orphaned ECM connection %px"
 				  " (conntrack gone, proto=%d src=%pI4n:%d dst=%pI4n:%d)\n",
 				  sync, ci, sync->protocol,
 				  &sync->flow_ip, ntohs(flow_ident),
@@ -1062,7 +1063,7 @@ static void ecm_ipa_ipv4_connection_sync_many_callback(void *app_data, struct ip
 		/*
 		 * We get a NACK from FW, which should not happen, restart the request
 		 */
-		IPAFEWARN("IPv4 conn stats request failed, restarting\n");
+		IPAFEERR("IPv4 conn stats request failed, restarting\n");
 		ecm_ipa_ipv4_stats_request_nack++;
 		if (ecm_ipa_ipv4_sync_req_msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_MSG)
 			ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies;
@@ -1423,30 +1424,23 @@ int ecm_ipa_ipv4_init(struct dentry *dentry)
 
 	struct dentry *ecm_stats_dentry = NULL;
 
-	if(log_buf == NULL) {
-		log_buf = ipc_log_context_create(50, "ipa_fe", 0x10000);
-	 	if (log_buf == NULL)
-			pr_err("failed to create IPC IPA FE log, continue...\n");
-	}
-
-	if(log_buf_low == NULL) {
-		log_buf_low = ipc_log_context_create(50, "ipa_fe_low", 0x10000);
- 		if (log_buf_low == NULL)
-			pr_err("failed to create IPC IPA FE low log, continue...\n");
-	}
-
 	if (!ecm_front_end_is_feature_supported(ECM_FE_FEATURE_IPA)) {
 		IPAFEERR("IPA IPv4 is disabled\n");
 		return 0;
 	}
+
+	ecm_ipa_common_ipc_log_init();
 
 	IPAFEDBG("ECM IPA IPv4 init\n");
 
 
 	if (!ecm_debugfs_create_dir("ecm_ipa_ipv4", dentry, &ecm_ipa_ipv4_dentry)) {
 		IPAFEERR_RL("Failed to create ecm ipa ipv4 directory in debugfs\n");
+		ecm_ipa_common_ipc_log_exit();
 		return result;
 	}
+
+	ecm_ipa_common_diag_low_debugfs_init(dentry);
 
 	ecm_ipa_ipv4_ctl_table_header = register_sysctl(ECM_IPA_IPV4_PATH, ecm_ipa_ipv4_ctl_table);
 	if (!ecm_ipa_ipv4_ctl_table_header) {
@@ -1560,6 +1554,7 @@ task_cleanup:
 		ecm_ipa_ipv4_ctl_table_header = NULL;
 	}
 	ecm_debugfs_remove_recursive(ecm_ipa_ipv4_dentry);
+	ecm_ipa_common_ipc_log_exit();
 	return result;
 }
 EXPORT_SYMBOL(ecm_ipa_ipv4_init);
@@ -1603,5 +1598,7 @@ void ecm_ipa_ipv4_exit(void)
 	if (ecm_ipa_ipv4_dentry) {
 		ecm_debugfs_remove_recursive(ecm_ipa_ipv4_dentry);
 	}
+
+	ecm_ipa_common_ipc_log_exit();
 }
 EXPORT_SYMBOL(ecm_ipa_ipv4_exit);

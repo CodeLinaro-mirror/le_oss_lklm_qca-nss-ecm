@@ -468,8 +468,10 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 	 */
 	elapsed = ecm_db_connection_elapsed_defunct_timer(ci);
 	if (elapsed < 0) {
-		IPAFEDBG("%px: conn serial:%u IPv6 defunct timer expired/invalid " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d - no further sync\n",
-				ci, sync->flow_rule_id,
+		IPAFEDBG_LOW("%px: conn serial:%u IPv6 defunct timer expired/invalid - no further sync\n",
+				ci, sync->flow_rule_id);
+		IPAFEDBG_LOW("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				ci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(sync->flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(sync->return_ident));
 		ecm_db_connection_deref(ci);
@@ -492,8 +494,8 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 
 	if (from_tx_packet_count || to_tx_packet_count) {
 		/* UL = FROM->TO, DL = TO->FROM; from_/to_ counters swapped on DL-init. */
-		IPAFEDBG_LOW("%px: sync stats %pI6:%d <-> %pI6:%d [%s-case]\n",
-				ci,
+		IPAFEDBG_LOW("%px: sync stats serial:%u %pI6:%d <-> %pI6:%d [%s-case]\n",
+				ci, sync->flow_rule_id,
 				sync->flow_ip, ntohs(sync->flow_ident),
 				sync->return_ip, ntohs(sync->return_ident),
 				ipa_uplink_case ? "UL" : "DL");
@@ -573,8 +575,10 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 		 * terminated by the ecm.
 		 * NOTE: We take no action here since that is performed by the destroy message ack.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv6 ECM final sync reason:%d " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				ci, sync->flow_rule_id, sync->reason,
+		IPAFEDBG_LOW("%px: conn serial:%u IPv6 ECM final sync reason:%d\n",
+				ci, sync->flow_rule_id, sync->reason);
+		IPAFEDBG_LOW("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				ci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(sync->flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(sync->return_ident));
 
@@ -599,8 +603,10 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 		/*
 		 * IPA has ended acceleration without instruction from the ECM.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv6 IPA final sync reason:%d " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				ci, sync->flow_rule_id, sync->reason,
+		IPAFEDBG_LOW("%px: conn serial:%u IPv6 IPA final sync reason:%d\n",
+				ci, sync->flow_rule_id, sync->reason);
+		IPAFEDBG_LOW("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				ci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(sync->flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(sync->return_ident));
 
@@ -616,7 +622,7 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv6_neigh_get(feci, ECM_DB_OBJ_DIR_FROM, from_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for " ECM_IP_ADDR_OCTAL_FMT " not found\n", ECM_IP_ADDR_TO_OCTAL(from_ip));
+				IPAFEDBG_LOW("Neighbour entry for " ECM_IP_ADDR_OCTAL_FMT " not found\n", ECM_IP_ADDR_TO_OCTAL(from_ip));
 			} else {
 				if (from_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for " ECM_IP_ADDR_OCTAL_FMT ": %px\n", ECM_IP_ADDR_TO_OCTAL(from_ip), neigh);
@@ -631,7 +637,7 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv6_neigh_get(feci, ECM_DB_OBJ_DIR_TO, to_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for " ECM_IP_ADDR_OCTAL_FMT " not found\n", ECM_IP_ADDR_TO_OCTAL(to_ip));
+				IPAFEDBG_LOW("Neighbour entry for " ECM_IP_ADDR_OCTAL_FMT " not found\n", ECM_IP_ADDR_TO_OCTAL(to_ip));
 			} else {
 				if (to_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for " ECM_IP_ADDR_OCTAL_FMT ": %px\n", ECM_IP_ADDR_TO_OCTAL(to_ip), neigh);
@@ -647,8 +653,10 @@ static void ecm_ipa_ipv6_process_one_conn_sync_msg(struct ipa_ipv6_conn_sync *sy
 	 * If connection should be re-generated then we need to force a deceleration
 	 */
 	if (unlikely(ecm_db_connection_regeneration_required_peek(ci))) {
-		IPAFEDBG("%px: conn serial:%u IPv6 generation changing - terminating acceleration " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				ci, sync->flow_rule_id,
+		IPAFEDBG_LOW("%px: conn serial:%u IPv6 generation changing - terminating acceleration\n",
+				ci, sync->flow_rule_id);
+		IPAFEDBG_LOW("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				ci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(sync->flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(sync->return_ident));
 		feci->decelerate(feci);
@@ -699,9 +707,10 @@ sync_conntrack:
 							       (int)ntohs(sync->return_ident_xlate));
 		if (ci) {
 			IPAFEWARN("%px: IPA Sync: defuncting orphaned ECM connection %px"
-				  " (conntrack gone, proto=%d src=" ECM_IP_ADDR_OCTAL_FMT
-				  ":%d dst=" ECM_IP_ADDR_OCTAL_FMT ":%d)\n",
-				  sync, ci, sync->protocol,
+				  " (conntrack gone, proto=%d)\n",
+				  sync, ci, sync->protocol);
+			IPAFEWARN("%px: src=" ECM_IP_ADDR_OCTAL_FMT ":%d dst=" ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				  sync,
 				  ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(sync->flow_ident),
 				  ECM_IP_ADDR_TO_OCTAL(return_ip_xlate), ntohs(sync->return_ident_xlate));
 			ecm_db_connection_make_defunct(ci);
@@ -1411,30 +1420,23 @@ int ecm_ipa_ipv6_init(struct dentry *dentry)
 
 	struct dentry *ecm_stats_dentry = NULL;
 
-	if(log_buf == NULL) {
-		log_buf = ipc_log_context_create(50, "ipa_fe", 0x10000);
-	 	if (log_buf == NULL)
-			pr_err("failed to create IPC IPA FE log, continue...\n");
-	}
-
-	if(log_buf_low == NULL) {
-		log_buf_low = ipc_log_context_create(50, "ipa_fe_low", 0x10000);
-	 	if (log_buf_low == NULL)
-			pr_err("failed to create IPC IPA FE low log, continue...\n");
-	}
-
 	if (!ecm_front_end_is_feature_supported(ECM_FE_FEATURE_IPA)) {
 		IPAFEDBG("IPA IPv6 is disabled\n");
 		return 0;
 	}
+
+	ecm_ipa_common_ipc_log_init();
 
 	IPAFEDBG("ECM IPA IPv6 init\n");
 
 
 	if (!ecm_debugfs_create_dir("ecm_ipa_ipv6", dentry, &ecm_ipa_ipv6_dentry)) {
 		IPAFEERR("Failed to create ecm ipa ipv6 directory in debugfs\n");
+		ecm_ipa_common_ipc_log_exit();
 		return result;
 	}
+
+	ecm_ipa_common_diag_low_debugfs_init(dentry);
 
 	ecm_ipa_ipv6_ctl_table_header = register_sysctl(ECM_IPA_IPV6_PATH, ecm_ipa_ipv6_ctl_table);
 	if (!ecm_ipa_ipv6_ctl_table_header) {
@@ -1549,6 +1551,7 @@ task_cleanup:
 		ecm_ipa_ipv6_ctl_table_header = NULL;
 	}
 	ecm_debugfs_remove_recursive(ecm_ipa_ipv6_dentry);
+	ecm_ipa_common_ipc_log_exit();
 	return result;
 }
 EXPORT_SYMBOL(ecm_ipa_ipv6_init);
@@ -1597,5 +1600,7 @@ void ecm_ipa_ipv6_exit(void)
 	if (ecm_ipa_ipv6_dentry) {
 		ecm_debugfs_remove_recursive(ecm_ipa_ipv6_dentry);
 	}
+
+	ecm_ipa_common_ipc_log_exit();
 }
 EXPORT_SYMBOL(ecm_ipa_ipv6_exit);

@@ -189,9 +189,11 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 
 		spin_unlock_bh(&feci->lock);
 
-		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel nack result mode:%d nack_count:%u/%u " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel nack result mode:%d nack_count:%u/%u\n",
 				feci, feci->ci, nircm->tuple.flow_rule_id, result_mode,
-				feci->stats.ae_nack, feci->stats.ae_nack_limit,
+				feci->stats.ae_nack, feci->stats.ae_nack_limit);
+		IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				feci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
 
@@ -233,8 +235,10 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 
 		spin_unlock_bh(&feci->lock);
 
-		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel OOO flush - cleared to mode:%d " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				feci, feci->ci, nircm->tuple.flow_rule_id, feci->accel_mode,
+		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel OOO flush - cleared to mode:%d\n",
+				feci, feci->ci, nircm->tuple.flow_rule_id, feci->accel_mode);
+		IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				feci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
 
@@ -273,8 +277,10 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 		int aci_index;
 		struct ecm_classifier_instance *assignments[ECM_CLASSIFIER_TYPES];
 
-		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel ACK - now accelerated " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				feci, feci->ci, nircm->tuple.flow_rule_id,
+		IPAFEDBG("%px: conn:%px serial:%u IPv6 accel ACK - now accelerated\n",
+				feci, feci->ci, nircm->tuple.flow_rule_id);
+		IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				feci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
 		/*
@@ -307,8 +313,10 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 		return;
 	}
 
-	IPAFEDBG("%px: conn:%px serial:%u IPv6 decelerate pending " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-			feci, feci->ci, nircm->tuple.flow_rule_id,
+	IPAFEDBG("%px: conn:%px serial:%u IPv6 decelerate pending\n",
+			feci, feci->ci, nircm->tuple.flow_rule_id);
+	IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+			feci,
 			ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 			ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
 
@@ -401,7 +409,7 @@ static void ecm_ipa_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	 */
 	if (!ecm_ipa_ipv6_accel_pending_set(feci)) {
 		ecm_ipa_stats_v6_inc(ECM_IPA_STATS_V6_EXCEPTION_PORTED, ECM_IPA_STATS_V6_EXCEPTION_PORTED_ACCEL_NOT_PERMITTED);
-		IPAFEDBG_LOW_RL("%px: Acceleration not permitted: %px skb=%px\n", feci, feci->ci, skb);
+		IPAFEDBG_LOW("%px: Acceleration not permitted: %px skb=%px\n", feci, feci->ci, skb);
 		return;
 	}
 
@@ -415,7 +423,7 @@ static void ecm_ipa_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	nim = (struct ipa_ipv6_msg *)kzalloc(sizeof(struct ipa_ipv6_msg), GFP_ATOMIC | __GFP_NOWARN);
 	if (!nim) {
 		ecm_ipa_stats_v6_inc(ECM_IPA_STATS_V6_EXCEPTION_PORTED, ECM_IPA_STATS_V6_EXCEPTION_PORTED_NO_MEM);
-		IPAFEWARN("%px: no memory for ipa ipv6 message structure instance: %px\n", feci, feci->ci);
+		IPAFEERR_RL("%px: no memory for ipa ipv6 message structure instance: %px\n", feci, feci->ci);
 		ecm_ipa_ipv6_accel_pending_clear(feci, ECM_FRONT_END_ACCELERATION_MODE_DECEL);
 		return;
 	}
@@ -1450,10 +1458,11 @@ static void ecm_ipa_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	IPAFEDBG_LOW("%px: flags: rule=%x valid=%x src_mac_valid=%x\n",
 			feci,
 			nircm->rule_flags, nircm->valid_flags, nircm->src_mac_rule.mac_valid_flags);
-	IPAFEDBG_LOW("%px: return_pppoe_session_id: %u return_pppoe_remote_mac: %pM\n"
-			" flow_pppoe_session_id: %u flow_pppoe_remote_mac: %pM\n",
+	IPAFEDBG_LOW("%px: return_pppoe_session_id: %u return_pppoe_remote_mac: %pM\n",
 			feci,
-			nircm->pppoe_rule.return_pppoe_session_id, nircm->pppoe_rule.return_pppoe_remote_mac,
+			nircm->pppoe_rule.return_pppoe_session_id, nircm->pppoe_rule.return_pppoe_remote_mac);
+	IPAFEDBG_LOW("%px: flow_pppoe_session_id: %u flow_pppoe_remote_mac: %pM\n",
+			feci,
 			nircm->pppoe_rule.flow_pppoe_session_id, nircm->pppoe_rule.flow_pppoe_remote_mac);
 	IPAFEDBG_LOW("%px: flow_qos_tag: %x (%u) return_qos_tag: %x (%u)\n"
 			" flow_int_pri: %x (%u) return_int_pri: %x (%u)\n",
@@ -1505,8 +1514,10 @@ static void ecm_ipa_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	 */
 	if (regen_occurrances != ecm_db_connection_regeneration_occurrances_get(feci->ci)) {
 		ecm_ipa_stats_v6_inc(ECM_IPA_STATS_V6_EXCEPTION_PORTED, ECM_IPA_STATS_V6_EXCEPTION_PORTED_REGEN_OCCURRED);
-		IPAFEDBG("%px: conn:%px serial:%u IPv6 regen occurred - aborting accel " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				feci, feci->ci, nircm->tuple.flow_rule_id,
+		IPAFEDBG("%px: conn:%px serial:%u IPv6 regen occurred - aborting accel\n",
+				feci, feci->ci, nircm->tuple.flow_rule_id);
+		IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				feci,
 				ECM_IP_ADDR_TO_OCTAL(src_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(dest_ip), ntohs(nircm->tuple.return_ident));
 		ecm_ipa_ipv6_accel_pending_clear(feci, ECM_FRONT_END_ACCELERATION_MODE_DECEL);
@@ -1691,14 +1702,18 @@ static void ecm_ipa_ported_ipv6_connection_destroy_callback(void *app_data, stru
 
 	IPAFEDBG_LOW("%px: response: %d\n", feci, nim->cm.response);
 	if (nim->cm.response != IPA_CMN_RESPONSE_ACK) {
-		IPAFEWARN("%px: conn:%px serial:%u IPv6 decel nack: %d " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-			feci, feci->ci, nirdm->tuple.flow_rule_id, nim->cm.error,
+		IPAFEWARN("%px: conn:%px serial:%u IPv6 decel nack: %d\n",
+			feci, feci->ci, nirdm->tuple.flow_rule_id, nim->cm.error);
+		IPAFEWARN("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+			feci,
 			ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nirdm->tuple.flow_ident),
 			ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nirdm->tuple.return_ident));
 		feci->accel_mode = ECM_FRONT_END_ACCELERATION_MODE_FAIL_DECEL;
 	} else {
-		IPAFEDBG("%px: conn:%px serial:%u IPv6 decel ACK - now decelerated " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
-				feci, feci->ci, nirdm->tuple.flow_rule_id,
+		IPAFEDBG("%px: conn:%px serial:%u IPv6 decel ACK - now decelerated\n",
+				feci, feci->ci, nirdm->tuple.flow_rule_id);
+		IPAFEDBG("%px: " ECM_IP_ADDR_OCTAL_FMT ":%d -> " ECM_IP_ADDR_OCTAL_FMT ":%d\n",
+				feci,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nirdm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nirdm->tuple.return_ident));
 		feci->accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
@@ -1765,7 +1780,7 @@ static bool ecm_ipa_ported_ipv6_connection_decelerate_msg_send(struct ecm_front_
 
 	nim = (struct ipa_ipv6_msg *)kzalloc(sizeof(struct ipa_ipv6_msg), GFP_ATOMIC | __GFP_NOWARN);
 	if (!nim) {
-		IPAFEWARN("%px: no memory for ipa ipv6 message structure instance: %px\n", feci, feci->ci);
+		IPAFEERR_RL("%px: no memory for ipa ipv6 message structure instance: %px\n", feci, feci->ci);
 		return false;
 	}
 
@@ -2502,7 +2517,7 @@ static bool ecm_ipa_ported_ipv6_connection_defunct_callback(void *arg, int *acce
 	 * Check if the connection can be defuncted.
 	 */
 	if (!ecm_front_end_common_connection_defunct_check(feci)) {
-		IPAFEDBG_LOW("%px: conn:%px IPv6 defunct check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
+		IPAFEDBG("%px: conn:%px IPv6 defunct check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
 		*accel_mode = feci->accel_mode;
 		spin_unlock_bh(&feci->lock);
 		return false;
@@ -2514,7 +2529,7 @@ static bool ecm_ipa_ported_ipv6_connection_defunct_callback(void *arg, int *acce
 	 * NOTE: If the mode is accel pending then the decel will be actioned when that is completed.
 	 */
 	if (!ecm_front_end_common_connection_decelerate_accel_mode_check(feci)) {
-		IPAFEDBG_LOW("%px: conn:%px IPv6 defunct decel mode check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
+		IPAFEDBG("%px: conn:%px IPv6 defunct decel mode check failed mode:%d\n", feci, feci->ci, feci->accel_mode);
 		*accel_mode = feci->accel_mode;
 		spin_unlock_bh(&feci->lock);
 		return false;
