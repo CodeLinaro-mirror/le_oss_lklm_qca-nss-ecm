@@ -27,3 +27,5 @@ void ecm_sdx_stats_exit(void);
 
 int ecm_sdx_init(struct dentry *dentry);
 void ecm_sdx_exit(void);
+
+ecm_db_iface_type_t ecm_sdx_stats_get_interface_type(void);
