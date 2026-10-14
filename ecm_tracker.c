@@ -449,6 +449,11 @@ version_check_done:
 
 		DEBUG_TRACE("%px: skb: %px ipv4\n", ip_hdr, skb);
 
+		if (unlikely(!v4_hdr)) {
+			DEBUG_WARN("%px: skb: %px v4 header is NULL\n", ip_hdr, skb);
+			return false;
+		}
+
 		/*
 		 * Process IPv4
 		 */
@@ -538,6 +543,11 @@ version_check_done:
 	/*
 	 * IPv6
 	 */
+	if (unlikely(!v6_hdr)) {
+		DEBUG_WARN("%px: skb: %px v6 header is NULL\n", ip_hdr, skb);
+		return false;
+	}
+
 	ECM_NIN6_ADDR_TO_IP_ADDR(ip_hdr->src_addr, v6_hdr->saddr);
 	ECM_NIN6_ADDR_TO_IP_ADDR(ip_hdr->dest_addr, v6_hdr->daddr);
 	ip_hdr->ip_header_length = 40;

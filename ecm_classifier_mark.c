@@ -215,9 +215,9 @@ static void ecm_classifier_mark_process(struct ecm_classifier_instance *aci, ecm
 	ecm_classifier_mark_result_t result;
 	struct ecm_db_connection_instance *ci;
 	bool skb_header_adjusted = false;
-	uint32_t l2_encap_len;
+	uint32_t l2_encap_len = 0;
 	uint16_t l2_encap_proto;
-	uint16_t skb_proto;
+	uint16_t skb_proto = 0;
 	uint32_t mark = 0;
 	ecm_classifier_mark_get_callback_t cb = NULL;
 	ecm_classifier_mark_type_t type = ECM_CLASSIFIER_MARK_TYPE_L2_ENCAP;

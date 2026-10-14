@@ -1960,11 +1960,9 @@ static int ecm_tracker_tcp_state_text_get_callback(struct ecm_tracker_instance *
 	spin_lock_bh(&ttii->lock);
 #ifdef ECM_TRACKER_DPI_SUPPORT_ENABLE
 	data_limit = ttii->data_limit;
-	sender_data[ECM_TRACKER_SENDER_TYPE_SRC] = ttii->sender_data[ECM_TRACKER_SENDER_TYPE_SRC];
-	sender_data[ECM_TRACKER_SENDER_TYPE_DEST] = ttii->sender_data[ECM_TRACKER_SENDER_TYPE_DEST];
+	memcpy(sender_data, ttii->sender_data, sizeof(sender_data));
 #endif
-	sender_states[ECM_TRACKER_SENDER_TYPE_SRC] = ttii->sender_states[ECM_TRACKER_SENDER_TYPE_SRC];
-	sender_states[ECM_TRACKER_SENDER_TYPE_DEST] = ttii->sender_states[ECM_TRACKER_SENDER_TYPE_DEST];
+	memcpy(sender_states, ttii->sender_states, sizeof(sender_states));
 	spin_unlock_bh(&ttii->lock);
 	connection_state = ecm_tracker_tcp_connection_state_matrix[sender_states[ECM_TRACKER_SENDER_TYPE_SRC].state][sender_states[ECM_TRACKER_SENDER_TYPE_DEST].state];
 
