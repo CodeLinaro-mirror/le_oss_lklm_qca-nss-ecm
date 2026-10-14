@@ -93,8 +93,26 @@ int ecm_ipa_ipv4_accelerated_count = 0;			/* Total offloads */
 int ecm_ipa_ipv4_pending_accel_count = 0;			/* Total pending offloads issued to the IPA / awaiting completion */
 int ecm_ipa_ipv4_pending_decel_count = 0;			/* Total pending deceleration requests issued to the IPA / awaiting completion */
 
-#define ECM_IPA_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(20000)
+/*
+ * Connection stats are synced every ECM_IPA_IPV4_STATS_SYNC_PERIOD using a
+ * stats-only request. Every ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD a full stats +
+ * timestamp request is used instead, as the timestamp flush is costly.
+ *
+ * Rounds are scheduled on a fixed grid of ECM_IPA_IPV4_STATS_SYNC_PERIOD, so
+ * the round duration does not add to the period. The period is 1024ms rather
+ * than 1000ms as it is a multiple of the timer wheel granularity (32ms at
+ * HZ=250), so a timer armed for a grid point is not rounded up past it.
+ */
+#define ECM_IPA_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(1024)
+#define ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD (20 * ECM_IPA_IPV4_STATS_SYNC_PERIOD)
 #define ECM_IPA_IPV4_STATS_SYNC_UDELAY 4000     /* Delay for 4 ms */
+/*
+ * Stats sync buffer, allocated once at init (389 IPv4 flows per request).
+ * The size given to the backend excludes the message header and must fit u16.
+ */
+#define ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE (64 * 1024)
+#define ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE (ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE - \
+	offsetof(struct ipa_ipv4_msg, msg.conn_stats_many))
 /*
  * Workqueues for connection stats synchronization and close processing.
  */
@@ -102,12 +120,13 @@ struct workqueue_struct *ecm_ipa_ipv4_workqueue;
 struct workqueue_struct *ecm_ipa_ipv4_close_workqueue;
 struct delayed_work ecm_ipa_ipv4_work;
 struct ipa_ipv4_msg *ecm_ipa_ipv4_sync_req_msg;
-static unsigned long int ecm_ipa_ipv4_next_req_time;
-static unsigned long int ecm_ipa_ipv4_roll_check_jiffies;
+static unsigned long int ecm_ipa_ipv4_round_jiffies;		/* Grid point of the current or next round */
+static unsigned long int ecm_ipa_ipv4_next_ts_req_time;		/* Grid point of the next stats + timestamp round */
 static unsigned long int ecm_ipa_ipv4_stats_request_success = 0;	/* Number of success stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_fail = 0;		/* Number of failed stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_nack = 0;		/* Number of NACK'd stats request */
 static bool ecm_ipa_ipv4_ct_notifier_registered;
+static unsigned long int ecm_ipa_ipv4_stats_ts_request_success = 0;	/* Number of success stats + timestamp request */
 
 /*
  * Limiting the acceleration of connections.
@@ -160,6 +179,8 @@ static void ecm_ipa_ipv4_close_work(struct work_struct *work)
 	ci = ecm_db_connection_serial_find_and_ref(close_work->serial);
 	if (!ci)
 		goto done;
+	IPAFEDBG_LOW("%px: IPv4 CT close: decelerating conn serial:%u\n",
+			ci, close_work->serial);
 
 	feci = ecm_db_connection_front_end_get_and_ref(ci);
 	if (feci) {
@@ -202,6 +223,8 @@ static void ecm_ipa_ipv4_queue_close(struct nf_conn *ct)
 				}
 			}
 			spin_unlock_bh(&feci->lock);
+			IPAFEDBG_LOW("%px: IPv4 CT close: IPA conn serial:%u\n",
+					ci, ecm_db_connection_serial_get(ci));
 		}
 		if (feci)
 			ecm_front_end_connection_deref(feci);
@@ -246,6 +269,7 @@ static int ecm_ipa_ipv4_conntrack_event(struct notifier_block *this,
 	    !ecm_ipa_ipv4_tcp_closing(ct))
 		return NOTIFY_DONE;
 
+	IPAFEDBG_LOW("%px: IPv4 TCP CT closing event\n", ct);
 	ecm_ipa_ipv4_queue_close(ct);
 	return NOTIFY_DONE;
 }
@@ -315,8 +339,13 @@ void ecm_ipa_ipv4_decel_done_time_update(struct ecm_front_end_connection_instanc
 /*
  * ecm_ipa_ipv4_process_one_conn_sync_msg()
  *	handle one conn from the IPA.
+ *
+ *	stats_only is true for a stats-only sync (no timestamp). Such a sync carries
+ *	no inc_ticks, so the defunct timer touch and the conntrack timeout bump are
+ *	left to the stats + timestamp sync. This keeps the elapsed time applied to
+ *	the conntrack timeout covering the full timestamp sync period.
  */
-static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sync)
+static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sync, bool stats_only)
 {
 	struct nf_conntrack_tuple_hash *h;
 	struct nf_conntrack_tuple tuple;
@@ -466,7 +495,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	/*
 	 * Keep connection alive and updated
 	 */
-	if (!ecm_db_connection_defunct_timer_touch(ci)) {
+	if (!stats_only && !ecm_db_connection_defunct_timer_touch(ci)) {
 		ecm_db_connection_deref(ci);
 		goto sync_conntrack;
 	}
@@ -713,7 +742,7 @@ sync_conntrack:
 	 * fall through to byte/packet accounting so we do not drop counts on
 	 * entries whose Time_Stamp did not move this sync interval.
 	 */
-	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
+	if (!stats_only && !test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
 		if (sync->inc_ticks) {
 			/*
 			 * Convert ms ticks from the IPA to jiffies. We know that inc_ticks is small
@@ -843,7 +872,7 @@ static void ecm_ipa_ipv4_stats_sync_callback(void *app_data, struct ipa_ipv4_msg
 		IPAFEDBG_LOW("Ignoring nim: %px - not sync: %d", nim, nim->cm.type);
 		return;
 	}
-	ecm_ipa_ipv4_process_one_conn_sync_msg(&nim->msg.conn_stats);
+	ecm_ipa_ipv4_process_one_conn_sync_msg(&nim->msg.conn_stats, false);
 }
 
 /*
@@ -969,9 +998,9 @@ static ssize_t ecm_ipa_ipv4_get_stats_request_counter(struct file *file,
 		return -ENOMEM;
 	}
 
-	ret = snprintf(buf, (ssize_t)PAGE_SIZE, "success=%lu\tfail=%lu\tnack=%lu\t\n",
+	ret = snprintf(buf, (ssize_t)PAGE_SIZE, "success=%lu\tfail=%lu\tnack=%lu\tts_success=%lu\t\n",
 			ecm_ipa_ipv4_stats_request_success, ecm_ipa_ipv4_stats_request_fail,
-			ecm_ipa_ipv4_stats_request_nack);
+			ecm_ipa_ipv4_stats_request_nack, ecm_ipa_ipv4_stats_ts_request_success);
 	if (ret < 0) {
 		kfree(buf);
 		return -EFAULT;
@@ -988,6 +1017,24 @@ static ssize_t ecm_ipa_ipv4_get_stats_request_counter(struct file *file,
 static struct file_operations ecm_ipa_ipv4_stats_request_counter_fops = {
 	.read = ecm_ipa_ipv4_get_stats_request_counter,
 };
+
+/*
+ * ecm_ipa_ipv4_queue_next_round()
+ *	Queue the stats sync work for the next grid point, skipping the missed ones.
+ *
+ * The timer is armed one tick before the grid point, which the timer wheel
+ * rounds up to the grid point itself.
+ */
+static void ecm_ipa_ipv4_queue_next_round(void)
+{
+	unsigned long int now = jiffies;
+
+	do {
+		ecm_ipa_ipv4_round_jiffies += ECM_IPA_IPV4_STATS_SYNC_PERIOD;
+	} while (time_after_eq(now, ecm_ipa_ipv4_round_jiffies - 1));
+
+	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ecm_ipa_ipv4_round_jiffies - 1 - now);
+}
 
 /*
  * ecm_ipa_ipv4_connection_sync_many_callback()
@@ -1007,7 +1054,8 @@ static void ecm_ipa_ipv4_connection_sync_many_callback(void *app_data, struct ip
 
 	if (nim->cm.response == IPA_CMN_RESPONSE_ACK) {
 		for (i = 0; i < nicsm->count; i++) {
-			ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm->conn_sync[i]);
+			ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm->conn_sync[i],
+					nim->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG);
 		}
 		ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index = nicsm->next;
 	} else {
@@ -1016,9 +1064,16 @@ static void ecm_ipa_ipv4_connection_sync_many_callback(void *app_data, struct ip
 		 */
 		IPAFEWARN("IPv4 conn stats request failed, restarting\n");
 		ecm_ipa_ipv4_stats_request_nack++;
+		if (ecm_ipa_ipv4_sync_req_msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_MSG)
+			ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies;
 		ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index = 0;
 	}
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
+
+	if (ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index != 0) {
+		queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
+	} else {
+		ecm_ipa_ipv4_queue_next_round();
+	}
 }
 
 /*
@@ -1033,7 +1088,7 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 	struct ipa_ipv4_conn_sync_many_msg *nicsm_req = &ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many;
 	ipa_tx_status_t ipa_tx_status;
 	int retry = 3, i = 0;
-	unsigned long int current_jiffies;
+	bool stats_only;
 
 	spin_lock_bh(&ecm_ipa_ipv4_lock);
 	if (ecm_ipa_ipv4_accelerated_count == 0) {
@@ -1046,22 +1101,25 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 	usleep_range(ECM_IPA_IPV4_STATS_SYNC_UDELAY - 100, ECM_IPA_IPV4_STATS_SYNC_UDELAY);
 
 	/*
-	 * If index is 0, we are starting a new round, but if we still have time remain
-	 * in this round, sleep until it ends
+	 * If index is 0, we are starting a new round
 	 */
 	if (nicsm_req->index == 0) {
-		current_jiffies = jiffies;
-
-		if (time_is_after_jiffies(ecm_ipa_ipv4_roll_check_jiffies))  {
-			ecm_ipa_ipv4_next_req_time = jiffies + ECM_IPA_IPV4_STATS_SYNC_PERIOD;
+		/*
+		 * The request type is chosen once per round so that all the pages of a
+		 * round are of the same type. Every ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD
+		 * request stats + timestamp, otherwise request stats only. The grid
+		 * point is used rather than jiffies so that the work latency cannot
+		 * push the stats + timestamp request to a later round.
+		 */
+		if (time_after_eq(ecm_ipa_ipv4_round_jiffies, ecm_ipa_ipv4_next_ts_req_time)) {
+			ecm_ipa_ipv4_sync_req_msg->cm.type = IPA_TX_CONN_STATS_SYNC_MANY_MSG;
+			ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies + ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD;
+		} else {
+			ecm_ipa_ipv4_sync_req_msg->cm.type = IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG;
 		}
-
-		if (time_after(ecm_ipa_ipv4_next_req_time, current_jiffies)) {
-			msleep(jiffies_to_msecs(ecm_ipa_ipv4_next_req_time - current_jiffies));
-		}
-		ecm_ipa_ipv4_roll_check_jiffies = jiffies;
-		ecm_ipa_ipv4_next_req_time = ecm_ipa_ipv4_roll_check_jiffies + ECM_IPA_IPV4_STATS_SYNC_PERIOD;
 	}
+
+	stats_only = (ecm_ipa_ipv4_sync_req_msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG);
 
 	while (retry) {
 		if (ecm_ipv4_terminate_pending) {
@@ -1070,8 +1128,11 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 		ipa_tx_status = ipa_be_ipv4_send_request(ecm_ipa_ipv4_mgr, ecm_ipa_ipv4_sync_req_msg);
 		if (ipa_tx_status == IPA_TX_SUCCESS) {
 			ecm_ipa_ipv4_stats_request_success++;
+			if (!stats_only) {
+				ecm_ipa_ipv4_stats_ts_request_success++;
+			}
         		for (i = 0; i < nicsm_req->count; i++) {
-    				ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm_req->conn_sync[i]);
+    				ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm_req->conn_sync[i], stats_only);
         		}
 
 			nicsm_req->count = 0;
@@ -1080,7 +1141,7 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 				queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
 			} else {
 				nicsm_req->index = 0;
-				queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+				ecm_ipa_ipv4_queue_next_round();
 			}
 			return;
 		} else {
@@ -1091,13 +1152,20 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
                 }
 	}
 
+	/*
+	 * If a stats + timestamp round did not complete, do it again in the next round
+	 */
+	if (!stats_only) {
+		ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies;
+	}
+
 reschedule:
 	/*
 	 * TX failed after retries, reschedule ourselves with fresh start
 	 */
 	nicsm_req->count = 0;
 	nicsm_req->index = 0;
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_queue_next_round();
 }
 
 /*
@@ -1111,7 +1179,8 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 	/*
 	 * Setup the connection sync msg/work/workqueue
 	 */
-	ecm_ipa_ipv4_sync_req_msg = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	BUILD_BUG_ON(ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE > U16_MAX);
+	ecm_ipa_ipv4_sync_req_msg = kzalloc(ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE, GFP_KERNEL);
 	if (!ecm_ipa_ipv4_sync_req_msg) {
 		return false;
 	}
@@ -1128,7 +1197,14 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 	 * Start with index 0 and calculate the size of the conn stats array
 	 */
 	nicsm->index = 0;
-	nicsm->size = PAGE_SIZE;
+	nicsm->size = ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE;
+
+	/*
+	 * Align the rounds to the grid. The first stats + timestamp round is due
+	 * one timestamp sync period from now.
+	 */
+	ecm_ipa_ipv4_round_jiffies = rounddown(jiffies, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies + ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD;
 
 	ecm_ipa_ipv4_workqueue = create_singlethread_workqueue("ecm_ipa_ipv4_workqueue");
 	if (!ecm_ipa_ipv4_workqueue) {
@@ -1145,7 +1221,7 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 		return false;
 	}
 	INIT_DELAYED_WORK(&ecm_ipa_ipv4_work, ecm_ipa_ipv4_stats_sync_req_work);
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_queue_next_round();
 
 	return true;
 }
