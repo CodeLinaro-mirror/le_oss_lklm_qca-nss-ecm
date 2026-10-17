@@ -9726,8 +9726,8 @@ static int ecm_interface_defunct_by_iface(int write, void *buffer, size_t *lenp,
 	}
 
 	count = *lenp;
-	if (count > (IFNAMSIZ * sizeof(char))) {
-		DEBUG_ERROR("maximum length supported is 16\n");
+	if ((count <= 0) || (count > (IFNAMSIZ * sizeof(char)))) {
+		DEBUG_ERROR("invalid length: %d, length must be between 1 and 16\n", count);
 		return -EINVAL;
 	}
 

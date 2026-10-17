@@ -425,6 +425,11 @@ static bool ecm_sdx_stats_ipv6_prefix_match(ip_addr_t host_ip,
 	int partial_idx;
 	uint32_t mask;
 
+	if (prefix > 128) {
+		DEBUG_WARN("invalid ipv6 prefix length=%d\n", prefix);
+		return false;
+	}
+
 	DEBUG_TRACE("In lan_prefix full_prefixes=%d, remaining=%d",
 		full_prefixes, remaining_bits);
 
@@ -438,7 +443,7 @@ static bool ecm_sdx_stats_ipv6_prefix_match(ip_addr_t host_ip,
 		}
 	}
 
-	if (remaining_bits > 0) {
+	if ((remaining_bits > 0) && (full_prefixes < total_prefixes)) {
 		partial_idx = 3 - full_prefixes;
 		mask = (~0U << (32 - remaining_bits));
 		DEBUG_TRACE("host remaning ip_addr=%u,host_ip=%u \n",
@@ -1260,14 +1265,14 @@ static int ecm_sdx_stats_ipv6_prefix_add(ip_addr_t ip, uint8_t prefix)
 
 	spin_lock_bh(&ecm_sdx_stats_prefix_lock);
 
-	for (i = 0; i < *count; i++) {
+	for (i = 0; (i < *count) && (i < ECM_SDX_STATS_MAX_LAN_PREFIX); i++) {
 		if (ECM_IP_ADDR_MATCH(arr[i].ip_addr, ip) && arr[i].prefix == prefix) {
 			DEBUG_TRACE("duplicate v6 prefix ignored idx=%u\n", i);
 			goto done;
 		}
 	}
 
-	if (*count == ECM_SDX_STATS_MAX_LAN_PREFIX) {
+	if (*count >= ECM_SDX_STATS_MAX_LAN_PREFIX) {
 		DEBUG_WARN("v6 prefix array full, max=%d\n", ECM_SDX_STATS_MAX_LAN_PREFIX);
 		ret = -ENOSPC;
 		goto done;

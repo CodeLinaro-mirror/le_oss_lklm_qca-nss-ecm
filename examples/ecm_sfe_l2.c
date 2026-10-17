@@ -373,6 +373,11 @@ static bool ecm_sfe_l2_defunct_by_port_buffer(char *buf)
 	 */
 	fields = buf;
 	option = strsep(&fields, "=");
+	if (!option || !fields) {
+		pr_err("invalid port option format\n");
+		return false;
+	}
+
 	if (!strcmp(option, "sport")) {
 		direction = 0;
 	} else if (!strcmp(option, "dport")) {
@@ -418,6 +423,11 @@ static bool ecm_sfe_l2_defunct_by_protocol_buffer(char *buf)
 
 	fields = buf;
 	option = strsep(&fields, "=");
+	if (!option || !fields) {
+		pr_err("invalid protocol option format\n");
+		return false;
+	}
+
 	if (strcmp(option, "protocol")) {
 		pr_err("invalid option name: %s\n", option);
 		return false;
@@ -1166,8 +1176,8 @@ static int ecm_sfe_l2_wan_name_handler(ECM_CTL_TABLE_CONST struct ctl_table *ctl
 	}
 
 	count = *lenp;
-	if (count > IFNAMSIZ) {
-		pr_err("Wan interface name is too long\n");
+	if ((count <= 0) || (count > IFNAMSIZ)) {
+		pr_err("Wan interface name length is invalid: %d\n", count);
 		return -EINVAL;
 	}
 
