@@ -436,6 +436,187 @@ bool ecm_ppe_ported_ipv6_bidir_sawf_rule_update(
 	return true;
 }
 
+#ifdef ECM_INTERFACE_MAP_T_ENABLE
+/* ecm_ppe_ported_ipv6_connection_is_mapt_accel_valid()
+ *	Check whether MAPT can be allowed to accelerate.
+ *
+ *	Returns true if the MAPT flow is valid for PPE acceleration.
+ *	Returns false if not; in that case *accel_mode is set to the appropriate
+ *	acceleration mode the caller should use when clearing the accel pending state:
+ *	  - ECM_FRONT_END_ACCELERATION_MODE_DECEL:            temporary failure, retry later
+ *	  - ECM_FRONT_END_ACCELERATION_MODE_FAIL_ACCEL_ENGINE: inner flow is on SFE,
+ *	    outer flow must also use SFE
+ */
+static bool ecm_ppe_ported_ipv6_connection_is_mapt_accel_valid(
+								struct ecm_front_end_connection_instance *feci,
+								struct ecm_db_iface_instance *ii, bool is_from,
+								ecm_front_end_acceleration_mode_t *accel_mode)
+{
+	struct in6_addr saddr, daddr;
+	uint8_t proto;
+	uint16_t sport, dport;
+	struct net_device *mapdev;
+	struct ipv6hdr ip6 = {0};
+	struct ecm_db_connection_instance *ci_v4;
+	__be32 src_ip_v4, dst_ip_v4;
+	ip_addr_t ecm_saddr_v4 = {0}, ecm_daddr_v4 = {0};
+	struct ecm_front_end_connection_instance *feci_v4;
+	ip_addr_t src_ip;
+	ip_addr_t dest_ip;
+	bool ppe_not_accel;
+	bool inner_on_sfe;
+
+	proto = ecm_db_connection_protocol_get(feci->ci);
+
+	/*
+	 * xlate_6_to_4() expects ip6.saddr to be the WAN (remote) IPv6 address.
+	 * For is_from=true (LAN->WAN): TO is the WAN side, so fetch TO as saddr.
+	 * For is_from=false (WAN->LAN): FROM is the WAN side, so fetch FROM as saddr.
+	 */
+	if (is_from) {
+		ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_TO, src_ip);
+		ECM_IP_ADDR_TO_NIN6_ADDR(saddr, src_ip);
+		ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_FROM, dest_ip);
+		ECM_IP_ADDR_TO_NIN6_ADDR(daddr, dest_ip);
+		sport = ecm_db_connection_port_get(feci->ci, ECM_DB_OBJ_DIR_TO);
+		dport = ecm_db_connection_port_get(feci->ci, ECM_DB_OBJ_DIR_FROM);
+	} else {
+		ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_FROM, src_ip);
+		ECM_IP_ADDR_TO_NIN6_ADDR(saddr, src_ip);
+		ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_TO, dest_ip);
+		ECM_IP_ADDR_TO_NIN6_ADDR(daddr, dest_ip);
+		sport = ecm_db_connection_port_get(feci->ci, ECM_DB_OBJ_DIR_FROM);
+		dport = ecm_db_connection_port_get(feci->ci, ECM_DB_OBJ_DIR_TO);
+	}
+
+	ip6.saddr = saddr;
+	ip6.daddr = daddr;
+
+	mapdev = dev_get_by_index(&init_net, ecm_db_iface_interface_identifier_get(ii));
+	if (!mapdev) {
+		DEBUG_TRACE("%px: MAPT dev not found\n", feci);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
+		return false;
+	}
+
+	/*
+	 * If the MAP-T device is being torn down, it may be present but not UP,
+	 * leading to a NULL nat46 instance. Treat this as a transient failure
+	 * and retry acceleration on the next packet.
+	 */
+	if (!(mapdev->flags & IFF_UP)) {
+		DEBUG_TRACE("%px: MAPT dev %s not usable (map_t:%d IFF_UP:%d), retry on next packet\n",
+				feci, mapdev->name, is_map_t_dev(mapdev), !!(mapdev->flags & IFF_UP));
+		dev_put(mapdev);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
+		return false;
+	}
+
+	if (!(xlate_6_to_4(mapdev, &ip6, proto, &src_ip_v4, &dst_ip_v4))) {
+		DEBUG_TRACE("%px: MAPT xlate_6_to_4 failed\n", feci);
+		dev_put(mapdev);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
+		return false;
+	}
+
+	ECM_NIN4_ADDR_TO_IP_ADDR(ecm_saddr_v4, src_ip_v4);
+	ECM_NIN4_ADDR_TO_IP_ADDR(ecm_daddr_v4, dst_ip_v4);
+
+	/*
+	 * Retrieve real LAN IP/ports via conntrack to avoid hash bucket mismatches
+	 * caused by NAPT44 NATed addresses. Fall back to translated addresses if
+	 * conntrack lookup fails.
+	 */
+	{
+		struct nf_conntrack_tuple tuple;
+		struct nf_conntrack_tuple_hash *h;
+		struct nf_conn *ct;
+		ip_addr_t ecm_real_wan = {0}, ecm_real_lan = {0};
+		uint16_t real_wan_port, real_lan_port;
+
+		memset(&tuple, 0, sizeof(tuple));
+		tuple.src.u3.ip    = src_ip_v4;    /* WAN IPv4 (always src from xlate) */
+		tuple.src.u.all    = htons(sport); /* WAN port */
+		tuple.src.l3num    = AF_INET;
+		tuple.dst.u3.ip    = dst_ip_v4;    /* CPE public IPv4 */
+		tuple.dst.u.all    = htons(dport); /* CPE public port */
+		tuple.dst.protonum = proto;
+		tuple.dst.dir      = IP_CT_DIR_REPLY;
+
+		h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
+		if (h) {
+			/*
+			 * NAPT44 case: the ORIGINAL direction is LAN_priv->WAN.
+			 * Use dst (WAN) as host1 and src (LAN_priv) as host2 so the
+			 * lookup hits the reverse-match path that checks interfaces[TO].
+			 */
+			ct = nf_ct_tuplehash_to_ctrack(h);
+			ECM_NIN4_ADDR_TO_IP_ADDR(ecm_real_wan,
+				ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u3.ip);
+			ECM_NIN4_ADDR_TO_IP_ADDR(ecm_real_lan,
+				ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip);
+			real_wan_port = ntohs(ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.u.all);
+			real_lan_port = ntohs(ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u.all);
+			nf_ct_put(ct);
+
+			ci_v4 = ecm_db_connection_mapt_find_and_ref(ecm_real_wan, ecm_real_lan,
+						proto, real_wan_port, real_lan_port, mapdev);
+		} else {
+			/*
+			 * Non-NAPT44: translated addresses are the real addresses.
+			 * ecm_saddr_v4=WAN, ecm_daddr_v4=LAN, sport=WAN port, dport=LAN port.
+			 */
+			ci_v4 = ecm_db_connection_mapt_find_and_ref(ecm_saddr_v4, ecm_daddr_v4,
+						proto, sport, dport, mapdev);
+		}
+	}
+
+	dev_put(mapdev);
+
+	if (!ci_v4) {
+		DEBUG_TRACE("%px: Wait till MAPT inner flow is found\n", feci);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
+		return false;
+	}
+
+	feci_v4 = ci_v4->feci;
+
+	/*
+	 * Read the inner flow's AE type and acceleration state under its lock
+	 * to get a consistent snapshot of both fields.
+	 */
+	spin_lock_bh(&feci_v4->lock);
+	ppe_not_accel = (feci_v4->accel_engine == ECM_FRONT_END_ENGINE_PPE) &&
+	                (feci_v4->accel_mode != ECM_FRONT_END_ACCELERATION_MODE_ACCEL);
+	inner_on_sfe  = (feci_v4->accel_engine == ECM_FRONT_END_ENGINE_SFE);
+	spin_unlock_bh(&feci_v4->lock);
+
+	if (ppe_not_accel) {
+		DEBUG_TRACE("%px: Wait till MAPT inner flow is accelerated\n", feci);
+		ecm_db_connection_deref(ci_v4);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_DECEL;
+		return false;
+	}
+
+#ifdef ECM_FRONT_END_SFE_ENABLE
+	if (inner_on_sfe) {
+		/*
+		 * The inner IPv4 flow is accelerated by SFE. For MAPT, both inner and outer
+		 * flows must use the same AE. Signal FAIL_ACCEL_ENGINE via accel_mode so the
+		 * caller triggers AE re-selection for the outer IPv6 MAPT flow to SFE.
+		 */
+		DEBUG_TRACE("%px: MAPT inner flow is on SFE; outer flow must also use SFE\n", feci);
+		ecm_db_connection_deref(ci_v4);
+		*accel_mode = ECM_FRONT_END_ACCELERATION_MODE_FAIL_ACCEL_ENGINE;
+		return false;
+	}
+#endif
+
+	ecm_db_connection_deref(ci_v4);
+	return true;
+}
+#endif
+
 /*
  * ecm_ppe_ported_ipv6_connection_accelerate()
  *	Accelerate a connection
@@ -474,13 +655,14 @@ static void ecm_ppe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	ip_addr_t dest_nat_ip;
 	bool is_defunct = false;
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-	int32_t bottom_iface_id;
 	bool is_ppeq = false;
+	bool is_flow_wifi = false, is_return_wifi = false;
+	bool is_flow_host_qos = false, is_return_host_qos = false;
+	int32_t flow_qdisc_iface_idx;
+	int32_t return_qdisc_iface_idx;
 #endif
 	ecm_db_direction_t ecm_dir;
 	uint8_t dest_mac_xlate[ETH_ALEN];
-	bool is_flow_dl_vp = false, is_return_dl_vp = false;
-	int err = -1;
 	ecm_front_end_acceleration_mode_t result_mode;
 	struct ecm_classifier_instance *aci;
 	struct ecm_classifier_rule_create ecrc;
@@ -635,27 +817,47 @@ static void ecm_ppe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 		if (ecm_front_end_common_intf_qdisc_check(iface_id, &is_ppeq) && !is_ppeq) {
 			/*
-			 * if is_flow_dl_vp is already set to true that means there is already linux qdisc
-			 * found on DL flows and this is another qdisc so reject this flow, since
-			 * we dont support more than one qdisc in the hierarchy. If is_flow_dl_vp
-			 * is false then go ahead and find whether this is ppe-vp DL flow, if yes
-			 * then accept the flow otherwise reject it since Linux qdisc is present
-			 * but flow is not ppe-vp DL.
+			 * if is_flow_wifi or is_flow_host_qos is already set to true that means
+			 * there is already linux qdisc found in the interface hierarchy and this is
+			 * another qdisc, so reject this flow as we dont support more than one qdisc
+			 * in the hierarchy.
 			 */
-			if (!is_flow_dl_vp) {
-				bottom_iface_id = ecm_db_iface_interface_identifier_get(from_ifaces[from_ifaces_first]);
-				is_flow_dl_vp = ecm_front_end_common_check_dl_vp_qdisc(bottom_iface_id);
-				if (is_flow_dl_vp) {
-					goto process_next_iface_flow;
-				}
+			if (is_flow_wifi || is_flow_host_qos) {
+				ecm_ppe_stats_v6_inc(feci, ECM_PPE_STATS_V6_EXCEPTION_PORTED, ECM_PPE_STATS_V6_EXCEPTION_PORTED_FROM_IFACE_QDISC_UNSUPPORTED);
+				DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+						feci, iface_id, ii_type, ii_name);
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				goto ported_accel_bad_rule;
 			}
 
+			/*
+			 * Determine if this is ppe-vp/DS flow and accept it.
+			 */
+			is_flow_wifi = ecm_front_end_common_check_wifi_qdisc(from_iface_id);
+			if (is_flow_wifi) {
+				flow_qdisc_iface_idx = list_index;
+				goto process_next_iface_flow;
+			}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+			/*
+			 * Determine if we can use host assisted qdisc processing for this flow.
+			 * It should not be a tunnel or wlan flow.
+			 */
+			if (!(ci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_FLOW) && !(ecm_front_end_common_check_if_vap(iface_id))) {
+				flow_qdisc_iface_idx = list_index;
+				is_flow_host_qos = true;
+				goto process_next_iface_flow;
+			}
+#endif
 			ecm_ppe_stats_v6_inc(feci, ECM_PPE_STATS_V6_EXCEPTION_PORTED, ECM_PPE_STATS_V6_EXCEPTION_PORTED_FROM_IFACE_QDISC_UNSUPPORTED);
-			DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+			DEBUG_TRACE("%px: PPE doesn't support host assisted qdisc for this flow:(%d) type:%d(%s) interface",
 					feci, iface_id, ii_type, ii_name);
 			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
 			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
 			goto ported_accel_bad_rule;
+
 		}
 
 process_next_iface_flow:
@@ -853,13 +1055,30 @@ process_next_iface_flow:
 			/*
 			 * If the IPsec flow is a decapsulation (outer) flow, set rule_flags to IPSEC_DECAP.
 			 */
-			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
+			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW)) {
 				pd6rc->rule_flags |= PPE_DRV_V6_RULE_FLAG_IPSEC_DECAP_FLOW;
 			}
 #else
 			rule_invalid = true;
 #endif
 			break;
+
+		case ECM_DB_IFACE_TYPE_MAP_T:
+		{
+#ifdef ECM_INTERFACE_MAP_T_ENABLE
+			ecm_front_end_acceleration_mode_t mapt_fail_mode;
+			if (!ecm_ppe_ported_ipv6_connection_is_mapt_accel_valid(feci, ii, true, &mapt_fail_mode)) {
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				kfree(pd6rc);
+				if (ecm_ppe_ipv6_accel_pending_clear(feci, mapt_fail_mode)) {
+					feci->is_defunct = false;
+				}
+				return;
+			}
+#endif
+		}
+		break;
 
 		case ECM_DB_IFACE_TYPE_VXLAN:
 		{
@@ -1035,23 +1254,42 @@ process_next_iface_flow:
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 		if (ecm_front_end_common_intf_qdisc_check(iface_id, &is_ppeq) && !is_ppeq) {
 			/*
-			 * if is_flow_dl_vp is already set to true that means there is already linux qdisc
-			 * found on DL flows and this is another qdisc so reject this flow, since
-			 * we dont support more than one qdisc in the hierarchy. If is_flow_dl_vp
-			 * is false then go ahead and find whether this is ppe-vp DL flow, if yes
-			 * then accept the flow otherwise reject it since Linux qdisc is present
-			 * but flow is not ppe-vp DL.
+			 * if is_return_wifi or is_return_host_qos is already set to true that means
+			 * there is already linux qdisc found in the interface hierarchy and this is
+			 * another qdisc, so reject this flow as we dont support more than one qdisc
+			 * in the hierarchy.
 			 */
-			if (!is_return_dl_vp) {
-				bottom_iface_id = ecm_db_iface_interface_identifier_get(to_ifaces[to_ifaces_first]);
-				is_return_dl_vp = ecm_front_end_common_check_dl_vp_qdisc(bottom_iface_id);
-				if (is_return_dl_vp) {
-					goto process_next_iface_return;
-				}
+			if (is_return_wifi || is_return_host_qos) {
+				ecm_ppe_stats_v6_inc(feci, ECM_PPE_STATS_V6_EXCEPTION_PORTED, ECM_PPE_STATS_V6_EXCEPTION_PORTED_TO_IFACE_QDISC_UNSUPPORTED);
+				DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+						feci, iface_id, ii_type, ii_name);
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				goto ported_accel_bad_rule;
 			}
 
+			/*
+			 * Determine if this is ppe-vp/DS flow and accept it.
+			 */
+			is_return_wifi = ecm_front_end_common_check_wifi_qdisc(to_iface_id);
+			if (is_return_wifi) {
+				return_qdisc_iface_idx = list_index;
+				goto process_next_iface_return;
+			}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+			/*
+			 * Determine if we can use host assisted qdisc processing for this flow.
+			 * It should not be a tunnel or wlan flow.
+			 */
+			if (!(ci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_FLOW) && !(ecm_front_end_common_check_if_vap(iface_id))) {
+				return_qdisc_iface_idx = list_index;
+				is_return_host_qos = true;
+				goto process_next_iface_return;
+			}
+#endif
 			ecm_ppe_stats_v6_inc(feci, ECM_PPE_STATS_V6_EXCEPTION_PORTED, ECM_PPE_STATS_V6_EXCEPTION_PORTED_TO_IFACE_QDISC_UNSUPPORTED);
-			DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+			DEBUG_TRACE("%px: PPE doesn't support host assisted qdisc for this flow:(%d) type:%d(%s) interface",
 					feci, iface_id, ii_type, ii_name);
 			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
 			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
@@ -1254,13 +1492,30 @@ process_next_iface_return:
 			/*
 			 * If the IPsec flow is a decapsulation (outer) flow, set rule_flags to IPSEC_DECAP.
 			 */
-			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
+			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW)) {
 				pd6rc->rule_flags |= PPE_DRV_V6_RULE_FLAG_IPSEC_DECAP_FLOW;
 			}
 #else
 			rule_invalid = true;
 #endif
 			break;
+
+		case ECM_DB_IFACE_TYPE_MAP_T:
+		{
+#ifdef ECM_INTERFACE_MAP_T_ENABLE
+			ecm_front_end_acceleration_mode_t mapt_fail_mode;
+			if (!ecm_ppe_ported_ipv6_connection_is_mapt_accel_valid(feci, ii, false, &mapt_fail_mode)) {
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				kfree(pd6rc);
+				if (ecm_ppe_ipv6_accel_pending_clear(feci, mapt_fail_mode)) {
+					feci->is_defunct = false;
+				}
+				return;
+			}
+#endif
+		}
+		break;
 
 		case ECM_DB_IFACE_TYPE_VXLAN:
 		{
@@ -1410,24 +1665,10 @@ process_next_iface_return:
 	 * Set up the flow and return qos tags
 	 */
 	if (pr->process_actions & ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG) {
-
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-		int32_t to_ppe_qos_intf = ecm_db_iface_interface_identifier_get(to_ifaces[to_ifaces_first]);
-		int32_t from_ppe_qos_intf = ecm_db_iface_interface_identifier_get(from_ifaces[from_ifaces_first]);
-#endif
 		pd6rc->qos_rule.flow_int_pri = (uint8_t)pr->flow_int_pri;
 		pd6rc->qos_rule.return_int_pri = (uint8_t)pr->return_int_pri;
 		pd6rc->qos_rule.qos_valid_flags |= PPE_DRV_VALID_FLAG_FLOW_PPE_QOS;
 		pd6rc->qos_rule.qos_valid_flags |= PPE_DRV_VALID_FLAG_RETURN_PPE_QOS;
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-		if (ecm_front_end_common_intf_qdisc_check(to_ppe_qos_intf, &is_ppeq) && is_ppeq) {
-			pd6rc->qos_rule.flow_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net, to_ppe_qos_intf), pr->flow_qos_tag);
-		}
-
-		if (ecm_front_end_common_intf_qdisc_check(from_ppe_qos_intf, &is_ppeq) && is_ppeq) {
-			pd6rc->qos_rule.return_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net,from_ppe_qos_intf), pr->return_qos_tag);
-		}
-#endif
 
 		pd6rc->qos_rule.flow_qos_tag = (uint32_t)pr->flow_qos_tag;
 		pd6rc->qos_rule.return_qos_tag = (uint32_t)pr->return_qos_tag;
@@ -1731,36 +1972,100 @@ process_next_iface_return:
 #endif
 	}
 
+#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 	/*
 	 * Fill Qdisc rule
 	 */
-	if (is_return_dl_vp) {
+	if (is_return_wifi) {
 		/*
-		 * Fill the qdisc rule in flow direction
+		 * if ppe-vp/ds is found in return, fill the qdisc rule in flow direction
 		 */
-		err = ecm_ppe_common_qdisc_rule_set(to_ifaces, to_ifaces_first, (uint32_t)pr->flow_qos_tag,
-				true, &pd6rc->qdisc_rule);
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(to_ifaces, to_ifaces_first, return_qdisc_iface_idx,
+					(uint32_t)pr->flow_qos_tag, true, true, &pd6rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in return direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
 
 		/*
-		 * If qdisc rule is set , add valid flag for qdisc info
+		 * If qdisc rule is set, add valid flag for qdisc info
 		 */
-		if (!err) {
-			pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_FLOW_HOST_QDISC_VALID;
-		}
+		pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_FLOW_WLAN_HOST_QDISC_VALID;
 	}
 
-	if (is_flow_dl_vp) {
+	if (is_flow_wifi) {
 		/*
-		 * Fill the qdisc rule in return direction
+		 * if ppe-vp/ds flow, fill the qdisc rule in return direction
 		 */
-		err = ecm_ppe_common_qdisc_rule_set(from_ifaces, from_ifaces_first, (uint32_t)pr->return_qos_tag,
-				false, &pd6rc->qdisc_rule);
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(from_ifaces, from_ifaces_first, flow_qdisc_iface_idx,
+					(uint32_t)pr->return_qos_tag, false, true, &pd6rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in flow direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
 
 		/*
-		 * If qdisc rule is set , add valid flag for qdisc info
+		 * If qdisc rule is set, add valid flag for qdisc info
 		 */
-		if (!err) {
-			pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_RETURN_HOST_QDISC_VALID;
+		pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_RETURN_WLAN_HOST_QDISC_VALID;
+	}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+	/*
+	 * Configure Qdisc rule for host assisted qdisc processing in flow direction.
+	 */
+	if (is_flow_host_qos) {
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(from_ifaces, from_ifaces_first, flow_qdisc_iface_idx,
+					(uint32_t)pr->return_qos_tag, false, false, &pd6rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in flow direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
+
+		/*
+		 * Set the valid flag for reverse direction as its for egress qdisc.
+		 */
+		pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_RETURN_E2E_HOST_ASSIST_QDISC;
+	}
+
+	/*
+	 * Configure Qdisc rule for host assisted qdisc processing in return direction.
+	 */
+	if (is_return_host_qos) {
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(to_ifaces, to_ifaces_first, return_qdisc_iface_idx,
+					(uint32_t)pr->flow_qos_tag, true, false, &pd6rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in return direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
+
+		/*
+		 * Set the valid flag for reverse direction as its for egress qdisc.
+		 */
+		pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_FLOW_E2E_HOST_ASSIST_QDISC;
+	}
+#endif
+#endif
+
+	/*
+	 * In case of unidirection acceleration, update only one flow first
+	 */
+	if (ci->unidir_accel_en) {
+		pd6rc->valid_flags |= PPE_DRV_V6_VALID_FLAG_UNIDIR_RULE;
+		if (ecm_db_connection_accel_sender_get(ci) == ECM_TRACKER_SENDER_TYPE_SRC) {
+			pd6rc->rule_dir.flow_accel = true;
+			feci->udp_flow_dir_accel = true;
+			pd6rc->rule_dir.return_accel = false;
+			feci->udp_return_dir_accel = false;
+		} else {
+			pd6rc->rule_dir.flow_accel = false;
+			feci->udp_flow_dir_accel = false;
+			pd6rc->rule_dir.return_accel = true;
+			feci->udp_return_dir_accel = true;
 		}
 	}
 
@@ -1889,6 +2194,19 @@ process_next_iface_return:
 	}
 
 	if (feci->fe_info.front_end_flags & ECM_FRONT_END_ENGINE_FLAG_PPE_VP) {
+		pd6rc->rule_flags |= PPE_DRV_V6_RULE_FLAG_VP_FLOW;
+	}
+
+	/*
+	 * Set VP_FLOW flag for WLAN flows when a Linux qdisc is configured
+	 * on the egress hierarchy and eventually DS flow takes PPE VP RX path
+	 * for Qdisc processing in host. This uses the tree_id field from edma
+	 * rx descriptor in VP path. Tunnel flows are currently not supported.
+	 */
+	if (pd6rc->valid_flags & (PPE_DRV_V6_VALID_FLAG_FLOW_WLAN_HOST_QDISC_VALID |
+					PPE_DRV_V6_VALID_FLAG_RETURN_WLAN_HOST_QDISC_VALID)) {
+		DEBUG_TRACE("%px: WiFi flow with qdisc, setting VP_FLOW for qdisc steering\n", feci);
+		pd6rc->rule_flags &= ~PPE_DRV_V6_RULE_FLAG_DS_FLOW;
 		pd6rc->rule_flags |= PPE_DRV_V6_RULE_FLAG_VP_FLOW;
 	}
 

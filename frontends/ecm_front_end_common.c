@@ -174,6 +174,9 @@ uint32_t ecm_fe_feature_list[ECM_FRONT_END_TYPE_MAX] = {
 	/* SFE type */
 	ECM_FE_FEATURE_SFE | ECM_FE_FEATURE_NON_PORTED | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_OVS_BRIDGE | ECM_FE_FEATURE_OVS_VLAN | ECM_FE_FEATURE_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_SRC_IF_CHECK | ECM_FE_FEATURE_MULTICAST,
 
 	/* PPE */
@@ -190,6 +193,9 @@ uint32_t ecm_fe_feature_list[ECM_FRONT_END_TYPE_MAX] = {
 	ECM_FE_FEATURE_MULTICAST | ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_IGS |
 	ECM_FE_FEATURE_SRC_IF_CHECK | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_DSCP_ACTION | ECM_FE_FEATURE_XFRM | ECM_FE_FEATURE_OVS_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_OVS_VLAN,
 
 	/*
@@ -199,10 +205,16 @@ uint32_t ecm_fe_feature_list[ECM_FRONT_END_TYPE_MAX] = {
 #ifndef ECM_PPE_SOURCE_INTERFACE_CHECK_ENABLE
 	ECM_FE_FEATURE_SFE | ECM_FE_FEATURE_NON_PORTED | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_OVS_BRIDGE | ECM_FE_FEATURE_OVS_VLAN | ECM_FE_FEATURE_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_PPE | ECM_FE_FEATURE_MULTICAST,
 #else
 	ECM_FE_FEATURE_SFE | ECM_FE_FEATURE_NON_PORTED | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_OVS_BRIDGE | ECM_FE_FEATURE_OVS_VLAN | ECM_FE_FEATURE_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_PPE | ECM_FE_FEATURE_MULTICAST | ECM_FE_FEATURE_SRC_IF_CHECK,
 #endif
 
@@ -212,10 +224,16 @@ uint32_t ecm_fe_feature_list[ECM_FRONT_END_TYPE_MAX] = {
 #ifndef ECM_PPE_SOURCE_INTERFACE_CHECK_ENABLE
 	ECM_FE_FEATURE_SFE | ECM_FE_FEATURE_NON_PORTED | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_OVS_BRIDGE | ECM_FE_FEATURE_OVS_VLAN | ECM_FE_FEATURE_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_PPE | ECM_FE_FEATURE_MULTICAST,
 #else
 	ECM_FE_FEATURE_SFE | ECM_FE_FEATURE_NON_PORTED | ECM_FE_FEATURE_CONN_LIMIT |
 	ECM_FE_FEATURE_OVS_BRIDGE | ECM_FE_FEATURE_OVS_VLAN | ECM_FE_FEATURE_BRIDGE |
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	ECM_FE_FEATURE_OVS_MULTICAST |
+#endif
 	ECM_FE_FEATURE_BONDING | ECM_FE_FEATURE_PPE | ECM_FE_FEATURE_MULTICAST | ECM_FE_FEATURE_SRC_IF_CHECK,
 #endif
 	/* IPA type */
@@ -326,58 +344,362 @@ bool ecm_front_end_is_xfrm_transport_inner(struct sk_buff *skb)
 	return false;
 }
 
+#ifdef ECM_XFRM_ENABLE
 /*
- * ecm_front_end_is_xfrm_flow()
- *	Returns true if the flow is an xfrm flow and identifies if the flow is xfrm inner.
+ * ecm_front_end_xfrm_outer2xs()
+ *	For outer flow (post-encapsulation, XFRM_TRANSFORMED), retrieve the xfrm
+ *	state via xfrm_state_lookup_byspi() using the SPI from the packet.
+ *	Handles both regular ESP (IPPROTO_ESP) and NAT-T UDP-encapsulated ESP
+ *	(IPPROTO_UDP, RFC 3948).  For NAT-T a zero SPI indicates IKE/keep-alive
+ *	and is skipped.
+ *	Caller must call xfrm_state_put() after use.
+ *	Returns NULL if the xfrm state cannot be found.
  */
-bool ecm_front_end_is_xfrm_flow(struct sk_buff *skb, struct ecm_tracker_ip_header *ip_hdr, bool *inner)
+struct xfrm_state *ecm_front_end_xfrm_outer2xs(struct sk_buff *skb, uint8_t protocol)
 {
-#ifdef CONFIG_XFRM
-	struct dst_entry *dst;
+	struct ip_esp_hdr *esph;
+	unsigned int esp_offset;
+	sa_family_t family;
 
 	/*
-	 * Packet seen after output transformation. We use the IPCB(skb) to check
-	 * for this condition. No custom code should mangle the IPCB: skb->cb area,
-	 * while the packet is traversing through the INET layer.
+	 * The ESP header offset is computed from the network header, not from
+	 * skb->transport_header: for an encapsulated (outer) flow the transport
+	 * header still refers to the inner L4 header, so it cannot be used here.
 	 */
-	if (ip_hdr->is_v4) {
-		if ((IPCB(skb)->flags & IPSKB_XFRM_TRANSFORMED)) {
-			DEBUG_TRACE("%px: Packet has undergone xfrm transformation\n", skb);
-			*inner = false;
-			return true;
-		}
-	} else if (IP6CB(skb)->flags & IP6SKB_XFRM_TRANSFORMED) {
-		DEBUG_TRACE("%px: Packet has undergone xfrm transformation\n", skb);
-		*inner = false;
-		return true;
-	}
+	family = (ip_hdr(skb)->version == 4) ? AF_INET : AF_INET6;
+	esp_offset = (family == AF_INET) ? (ip_hdr(skb)->ihl * 4) : sizeof(struct ipv6hdr);
 
-	if (ip_hdr->protocol == IPPROTO_ESP) {
-		DEBUG_TRACE("%px: ESP Passthrough packet\n", skb);
-		return false;
+	/*
+	 * FIXME:  Caller must ensure only NAT-T packets are passed.
+	 */
+	if (protocol == IPPROTO_UDP)
+		esp_offset += sizeof(struct udphdr);
+
+	esph = (struct ip_esp_hdr *)(skb_network_header(skb) + esp_offset);
+
+	/*
+	 * Make sure the ESP header is present in the skb before dereferencing it.
+	 * A zero SPI indicates IKE/keep-alive traffic.
+	 */
+	if (!pskb_may_pull(skb, esp_offset + sizeof(*esph)) || !esph->spi)
+		return NULL;
+
+	return xfrm_state_lookup_byspi(dev_net(skb->dev), esph->spi, family);
+}
+
+/*
+ * ecm_front_end_xfrm_inner2xs()
+ *	For inner flow (decapsulated, WAN to LAN), retrieve the xfrm state
+ *	from the sec_path attached to the skb.
+ *	Returns NULL if the xfrm state cannot be found.
+ */
+struct xfrm_state *ecm_front_end_xfrm_inner2xs(struct sk_buff *skb)
+{
+	struct sec_path *sp = skb_sec_path(skb);
+
+	if (sp && sp->len > 0)
+		return sp->xvec[sp->len - 1];
+
+	return NULL;
+}
+
+/*
+ * ecm_front_end_xfrm_dst2xs()
+ *	For inner flow (plain text destined for xfrm, LAN to WAN),
+ *	retrieve the xfrm state from dst->xfrm.
+ *	Returns NULL if the xfrm state cannot be found.
+ */
+struct xfrm_state *ecm_front_end_xfrm_dst2xs(struct sk_buff *skb)
+{
+	struct dst_entry *dst = skb_dst(skb);
+
+	if (dst && dst->xfrm)
+		return dst->xfrm;
+
+	return NULL;
+}
+
+/*
+ * ecm_front_end_xfrm_xs2dev()
+ *	Get the net device associated with the EIP IPsec xfrm state.
+ *
+ *	The EIP IPsec client (eip_ipsec_xfrm.c) stores the IPsec tunnel net
+ *	device in xs->data and marks the xfrm state with
+ *	XFRM_STATE_OFFLOAD_HW when it is offloaded.  This function checks
+ *	that flag before accessing xs->data, ensuring we only return a device
+ *	for EIP-managed states.
+ *	Returns NULL if the xfrm state is not managed by EIP or has no device.
+ */
+struct net_device *ecm_front_end_xfrm_xs2dev(struct xfrm_state *xs)
+{
+	if (!xs)
+		return NULL;
+
+	if (!(xs->xflags & XFRM_STATE_OFFLOAD_HW))
+		return NULL;
+
+	return xs->data;
+}
+
+/*
+ * ecm_front_end_xfrm_get_offloads()
+ *	Retrieve HW offload capability flags from the xfrm state for the given flow.
+ *
+ *	For outer flows (post-encapsulation): uses ecm_front_end_xfrm_outer2xs()
+ *	which handles both regular ESP and NAT-T (UDP-encapsulated ESP, RFC 3948).
+ *	For inner flows (decapsulated): uses ecm_front_end_xfrm_inner2xs().
+ *	For inner flows (plain text destined for xfrm): uses ecm_front_end_xfrm_dst2xs().
+ *	Returns 0 on success, else a negative error code.
+ */
+static int ecm_front_end_xfrm_get_offloads(struct sk_buff *skb,
+					   enum ecm_xfrm_flow_type flow_type,
+					   bool *inner_offload, bool *outer_offload)
+{
+	struct xfrm_state *xs;
+
+	if (!inner_offload || !outer_offload)
+		return -EINVAL;
+
+	/*
+	 * There are no offload flags to retrieve for a non-xfrm flow.
+	 */
+	if (flow_type == ECM_XFRM_FLOW_NOT_XFRM)
+		return -EINVAL;
+
+	if (flow_type == ECM_XFRM_FLOW_OUTER) {
+		/*
+		 * Outer flow (post-encapsulation): retrieve xfrm state from the
+		 * ESP SPI.  Handles both regular ESP and NAT-T (UDP-encapsulated ESP).
+		 */
+		xs = ecm_front_end_xfrm_outer2xs(skb, (ip_hdr(skb)->version == 4) ?
+						 ip_hdr(skb)->protocol : ipv6_hdr(skb)->nexthdr);
+		if (!xs)
+			return -EINVAL;
+
+		*inner_offload = !!(xs->xflags & XFRM_STATE_OFFLOAD_HW_INNER);
+		*outer_offload = !!(xs->xflags & XFRM_STATE_OFFLOAD_HW);
+		xfrm_state_put(xs);
+		return 0;
 	}
 
 	/*
-	 * skb's sp is set for decapsulated packet
+	 * Inner flow: retrieve the xfrm state from sec_path (decapsulated,
+	 * WAN to LAN) or from dst->xfrm (plain text destined for xfrm, LAN to WAN).
 	 */
-	if (secpath_exists(skb)) {
-		DEBUG_TRACE("%px: Packet has undergone xfrm decapsulation((%d)\n", skb, ip_hdr->protocol);
-		*inner = true;
-		return true;
+	xs = ecm_front_end_xfrm_inner2xs(skb);
+	if (xs || (xs = ecm_front_end_xfrm_dst2xs(skb))) {
+		*inner_offload = !!(xs->xflags & XFRM_STATE_OFFLOAD_HW_INNER);
+		*outer_offload = !!(xs->xflags & XFRM_STATE_OFFLOAD_HW);
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+/*
+ * ecm_front_end_xfrm_flow_type()
+ *	Detect whether the skb belongs to an xfrm-managed flow.
+ *
+ *	Returns ECM_XFRM_FLOW_NOT_XFRM if not an xfrm flow,
+ *	        ECM_XFRM_FLOW_INNER for inner (plain-text) flows,
+ *	        ECM_XFRM_FLOW_OUTER for outer (encrypted/transformed) flows.
+ */
+static enum ecm_xfrm_flow_type ecm_front_end_xfrm_flow_type(struct sk_buff *skb)
+{
+	struct xfrm_state *xs;
+	uint32_t xfrm_flags;
+	uint32_t xfrm_transformed;
+	uint8_t protocol;
+	uint8_t ip_ver;
+
+	/*
+	 * Packet seen after output transformation (outer/encrypted flow) is
+	 * flagged in the IPCB(skb)/IP6CB(skb) area. No custom code should mangle
+	 * the CB area while the packet traverses the INET layer.
+	 */
+	ip_ver = ip_hdr(skb)->version;
+	switch (ip_ver) {
+	case 4:	/* IPv4 flow */
+		protocol = ip_hdr(skb)->protocol;
+		xfrm_flags = IPCB(skb)->flags;
+		xfrm_transformed = IPSKB_XFRM_TRANSFORMED;
+		break;
+
+	case 6:	/* IPv6 flow */
+		protocol = ipv6_hdr(skb)->nexthdr;
+		xfrm_flags = IP6CB(skb)->flags;
+		xfrm_transformed = IP6SKB_XFRM_TRANSFORMED;
+		break;
+
+	default:
+		return ECM_XFRM_FLOW_NOT_XFRM;
+	}
+
+	if (xfrm_flags & xfrm_transformed) {
+		DEBUG_TRACE("%px: IPv%u packet has undergone xfrm transformation (protocol=%u)\n",
+			    skb, ip_ver, protocol);
+		return ECM_XFRM_FLOW_OUTER;
 	}
 
 	/*
-	 * dst->xfrm is valid for lan to wan plain packet
+	 * At this point we know that the flow is not IPsec transformed, so an
+	 * ESP packet here is an ESP passthrough flow.
 	 */
-	dst = skb_dst(skb);
-	if (dst && dst->xfrm) {
-		DEBUG_TRACE("%px: Plain text packet destined for xfrm(%d)\n", skb, ip_hdr->protocol);
-		*inner = true;
-		return true;
+	if (protocol == IPPROTO_ESP) {
+		DEBUG_TRACE("%px: ESP passthrough packet\n", skb);
+		return ECM_XFRM_FLOW_NOT_XFRM;
 	}
+
+	/*
+	 * Check for inner flow; sec_path is set for decapsulated packets
+	 * (WAN to LAN) and dst->xfrm is valid for plain text packets destined
+	 * for xfrm (LAN to WAN).
+	 */
+	xs = ecm_front_end_xfrm_inner2xs(skb);
+	if (xs || (xs = ecm_front_end_xfrm_dst2xs(skb))) {
+		DEBUG_TRACE("%px: xfrm inner flow (protocol=%u)\n", skb, protocol);
+		return ECM_XFRM_FLOW_INNER;
+	}
+
+	return ECM_XFRM_FLOW_NOT_XFRM;
+}
+#endif /* ECM_XFRM_ENABLE */
+
+/*
+ * ecm_front_end_xfrm_flow_accel_check()
+ *	Master function: returns the xfrm flow type for the packet.
+ *
+ * Returns ECM_XFRM_FLOW_NOT_XFRM if the packet is not xfrm-managed,
+ * ECM_XFRM_FLOW_INNER for inner (plain-text) flows,
+ * ECM_XFRM_FLOW_OUTER for outer (encrypted/transformed) flows.
+ *
+ * Also populates inner_offload and outer_offload with the HW offload
+ * capability flags from the xfrm state.
+ *
+ * Flow detection is delegated to ecm_front_end_xfrm_flow_type().
+ * HW offload flag retrieval is delegated to ecm_front_end_xfrm_get_offloads(),
+ * which uses ecm_front_end_xfrm_outer2xs() for outer flows
+ * (covering both regular ESP and NAT-T) and the secpath/dst helpers for
+ * inner flows.
+ */
+enum ecm_xfrm_flow_type ecm_front_end_xfrm_flow_accel_check(struct sk_buff *skb, bool *inner_offload, bool *outer_offload)
+{
+#ifdef ECM_XFRM_ENABLE
+	enum ecm_xfrm_flow_type flow_type;
+
+	if (!inner_offload || !outer_offload)
+		return ECM_XFRM_FLOW_NOT_XFRM;
+
+	*inner_offload = false;
+	*outer_offload = false;
+
+	flow_type = ecm_front_end_xfrm_flow_type(skb);
+
+	/*
+	 * If the offload flags cannot be retrieved then the flow is not
+	 * managed by the AE, so treat it as a non-xfrm flow.
+	 */
+	if (ecm_front_end_xfrm_get_offloads(skb, flow_type, inner_offload, outer_offload))
+		return ECM_XFRM_FLOW_NOT_XFRM;
+
+	return flow_type;
+#else
+	return ECM_XFRM_FLOW_NOT_XFRM;
 #endif
+}
 
-	return false;
+/*
+ * ecm_front_end_chk_n_set_ipsec_flow_flags()
+ *	Identify IPsec flow direction and set the appropriate connection flag.
+ */
+void ecm_front_end_chk_n_set_ipsec_flow_flags(struct sk_buff *skb, struct ecm_db_connection_instance *ci)
+{
+	enum ecm_xfrm_flow_type flow_type;
+	bool inner_accel = false;
+	bool outer_accel = false;
+
+	flow_type = ecm_front_end_xfrm_flow_accel_check(skb, &inner_accel, &outer_accel);
+	if (flow_type == ECM_XFRM_FLOW_INNER) {
+		ecm_db_connection_flag_set(ci, ECM_DB_CONNECTION_FLAGS_IPSEC_INNER_FLOW);
+		DEBUG_TRACE("%px: IPsec inner flow - setting IPSEC_INNER_FLOW flag\n", ci);
+	} else if (flow_type == ECM_XFRM_FLOW_OUTER) {
+		ecm_db_connection_flag_set(ci, ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW);
+		DEBUG_TRACE("%px: IPsec outer flow - setting IPSEC_OUTER_FLOW flag\n", ci);
+	}
+}
+
+/*
+ * ecm_front_end_get_xfrm_dev_n_hold()
+ *	Common helper: detect xfrm flow type from skb and return the held
+ *	EIP IPsec tunnel net device (ipsecX).
+ *
+ *	This consolidates the repeated pattern used wherever ECM needs the
+ *	IPsec device:
+ *	  - For outer (post-encap) flows: looks up xfrm state via SPI.
+ *	  - For inner (plain-text) flows: looks up xfrm state via sec_path
+ *	    (WAN->LAN decapsulated) or dst->xfrm (LAN->WAN pre-encap).
+ *	  - For non-xfrm flows: returns NULL immediately.
+ *
+ *	Caller must call dev_put() after use.
+ *	Returns NULL if the flow is not xfrm-managed or not EIP-offloaded.
+ */
+struct net_device *ecm_front_end_get_xfrm_dev_n_hold(struct sk_buff *skb)
+{
+#ifdef ECM_XFRM_ENABLE
+	struct net_device *ipsec_dev = NULL;
+	enum ecm_xfrm_flow_type flow_type;
+	struct iphdr *iph = ip_hdr(skb);
+	struct xfrm_state *xs = NULL;
+	bool inner_offload = false;
+	bool outer_offload = false;
+	uint8_t proto;
+
+	proto = (iph->version == 4) ? iph->protocol : ipv6_hdr(skb)->nexthdr;
+
+	flow_type = ecm_front_end_xfrm_flow_accel_check(skb, &inner_offload, &outer_offload);
+	switch (flow_type) {
+	case ECM_XFRM_FLOW_OUTER:
+		/*
+		 * Outer flow (post-encapsulation): look up the state by SPI.
+		 * This takes a reference on the state, released below.
+		 */
+		xs = ecm_front_end_xfrm_outer2xs(skb, proto);
+		break;
+
+	case ECM_XFRM_FLOW_INNER:
+		/*
+		 * Inner flow: sec_path for the decapsulated (WAN to LAN)
+		 * direction, dst->xfrm for the pre-encap (LAN to WAN) direction.
+		 */
+		xs = ecm_front_end_xfrm_inner2xs(skb);
+		if (!xs)
+			xs = ecm_front_end_xfrm_dst2xs(skb);
+
+		break;
+
+	default:
+		return NULL;
+	}
+
+	/*
+	 * Device retrieval and the hold are common to both directions.
+	 */
+	ipsec_dev = ecm_front_end_xfrm_xs2dev(xs);
+	if (ipsec_dev)
+		dev_hold(ipsec_dev);
+
+	/*
+	 * Release the state reference taken by ecm_front_end_xfrm_outer2xs().
+	 * This is done after the dev_hold() above, since the state is what
+	 * keeps xs->data alive.
+	 */
+	if ((flow_type == ECM_XFRM_FLOW_OUTER) && xs)
+		xfrm_state_put(xs);
+
+	return ipsec_dev;
+#else
+	return NULL;
+#endif
 }
 
 /*
@@ -386,27 +708,27 @@ bool ecm_front_end_is_xfrm_flow(struct sk_buff *skb, struct ecm_tracker_ip_heade
  */
 bool ecm_front_end_feature_check(struct sk_buff *skb, struct ecm_tracker_ip_header *ip_hdr)
 {
-	bool inner = 0;
+	struct net_device *ipsec_dev;
+	bool inner_offload = false;
+	bool outer_offload = false;
 
-	if (ecm_front_end_is_xfrm_flow(skb, ip_hdr, &inner)) {
-#ifdef ECM_XFRM_ENABLE
-		struct net_device *ipsec_dev;
-		int32_t interface_type;
-
-		/*
-		 * Check if the transformation for this flow
-		 * is done by AE. If yes, then try to accelerate.
-		 */
-		ipsec_dev = ecm_interface_get_and_hold_ipsec_tun_netdev(NULL, skb, &interface_type);
-		if (!ipsec_dev) {
-			DEBUG_TRACE("%px xfrm flow not managed by NSS; skip it\n", skb);
-			return false;
-		}
+	/*
+	 * Detect the xfrm flow type and retrieve the EIP IPsec tunnel device.
+	 * Returns NULL for non-xfrm flows or flows not managed by EIP.
+	 */
+	ipsec_dev = ecm_front_end_get_xfrm_dev_n_hold(skb);
+	if (ipsec_dev) {
 		dev_put(ipsec_dev);
-#else
-		DEBUG_TRACE("%px xfrm flow, but accel is disabled; skip it\n", skb);
+		return true;
+	}
+
+	/*
+	 * If the flow is xfrm-managed but no EIP device was found,
+	 * it is not acceleratable.
+	 */
+	if (ecm_front_end_xfrm_flow_accel_check(skb, &inner_offload, &outer_offload) != ECM_XFRM_FLOW_NOT_XFRM) {
+		DEBUG_TRACE("%px: xfrm flow not managed by AE; skip it\n", skb);
 		return false;
-#endif
 	}
 
 	return true;
@@ -495,6 +817,46 @@ void ecm_front_end_bond_notifier_exit(void)
 }
 #endif
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+/*
+ * ecm_front_end_common_pon_eg_vlan_action_to_string()
+ *	Convert a PON egress VLAN action to its string equivalent
+ */
+static const char *ecm_front_end_common_pon_eg_vlan_action_to_string(nss_pon_egress_vlan_action_t action)
+{
+	switch (action) {
+	case NSS_PON_EGRESS_VLAN_ACTION_AGNOSTIC:
+		return "agnostic";
+	case NSS_PON_EGRESS_VLAN_ACTION_UNTAG:
+		return "untag";
+	case NSS_PON_EGRESS_VLAN_ACTION_SINGLE:
+		return "single";
+	case NSS_PON_EGRESS_VLAN_ACTION_DOUBLE:
+		return "double";
+	default:
+		return "unknown";
+	}
+}
+
+/*
+ * ecm_front_end_common_pon_in_vlan_action_to_string()
+ *	Convert a PON ingress VLAN action to its string equivalent
+ */
+static const char *ecm_front_end_common_pon_in_vlan_action_to_string(nss_pon_ingress_vlan_action_t action)
+{
+	switch (action) {
+	case NSS_PON_INGRESS_VLAN_MATCH_AGNOSTIC:
+		return "agnostic";
+	case NSS_PON_INGRESS_VLAN_MATCH_SINGLE:
+		return "single";
+	case NSS_PON_INGRESS_VLAN_MATCH_DOUBLE:
+		return "double";
+	default:
+		return "unknown";
+	}
+}
+#endif
+
 #ifdef ECM_STATE_OUTPUT_ENABLE
 /*
  * ecm_front_end_common_connection_state_get()
@@ -511,6 +873,13 @@ int ecm_front_end_common_connection_state_get(struct ecm_front_end_connection_in
 	char *ae_selection_done = "precedence-array";
 	uint32_t valid_flags;
 	uint32_t rule_flags;
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	bool pon_accel_allowed[2];
+	nss_pon_egress_vlan_action_t pon_eg_vlan_action[2];
+	nss_pon_ingress_vlan_action_t pon_in_vlan_action[2];
+	struct nss_pon_vlan_rule pon_eg_vlan_tag[2];
+	struct nss_pon_vlan_rule pon_in_vlan_tag[2];
+#endif
 
 	spin_lock_bh(&feci->lock);
 	can_accel = feci->can_accel;
@@ -525,6 +894,13 @@ int ecm_front_end_common_connection_state_get(struct ecm_front_end_connection_in
 	}
 
 	memcpy(&stats, &feci->stats, sizeof(struct ecm_front_end_connection_mode_stats));
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	memcpy(pon_accel_allowed, feci->pon_accel_allowed, sizeof(pon_accel_allowed));
+	memcpy(pon_eg_vlan_action, feci->pon_eg_vlan_action, sizeof(pon_eg_vlan_action));
+	memcpy(pon_in_vlan_action, feci->pon_in_vlan_action, sizeof(pon_in_vlan_action));
+	memcpy(pon_eg_vlan_tag, feci->pon_eg_vlan_tag, sizeof(pon_eg_vlan_tag));
+	memcpy(pon_in_vlan_tag, feci->pon_in_vlan_tag, sizeof(pon_in_vlan_tag));
+#endif
 	spin_unlock_bh(&feci->lock);
 
 	if ((result = ecm_state_prefix_add(sfi, conn_type))) {
@@ -616,6 +992,51 @@ int ecm_front_end_common_connection_state_get(struct ecm_front_end_connection_in
 	}
 #endif
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	if ((result = ecm_state_write(sfi, "pon_accel_allowed_orig", "%d", pon_accel_allowed[ECM_TRACKER_SENDER_TYPE_SRC]))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_in_vlan_action_orig", "%s",
+				       ecm_front_end_common_pon_in_vlan_action_to_string(pon_in_vlan_action[ECM_TRACKER_SENDER_TYPE_SRC])))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_in_vlan_tag_orig", "primary: %x, secondary: %x",
+				       pon_in_vlan_tag[ECM_TRACKER_SENDER_TYPE_SRC].primary_vlan_tag,
+				       pon_in_vlan_tag[ECM_TRACKER_SENDER_TYPE_SRC].secondary_vlan_tag))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_eg_vlan_action_orig", "%s",
+				       ecm_front_end_common_pon_eg_vlan_action_to_string(pon_eg_vlan_action[ECM_TRACKER_SENDER_TYPE_SRC])))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_eg_vlan_tag_orig", "primary: %x, secondary: %x",
+				       pon_eg_vlan_tag[ECM_TRACKER_SENDER_TYPE_SRC].primary_vlan_tag,
+				       pon_eg_vlan_tag[ECM_TRACKER_SENDER_TYPE_SRC].secondary_vlan_tag))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_accel_allowed_reply", "%d", pon_accel_allowed[ECM_TRACKER_SENDER_TYPE_DEST]))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_in_vlan_action_reply", "%s",
+				       ecm_front_end_common_pon_in_vlan_action_to_string(pon_in_vlan_action[ECM_TRACKER_SENDER_TYPE_DEST])))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_in_vlan_tag_reply", "primary: %x, secondary: %x",
+				       pon_in_vlan_tag[ECM_TRACKER_SENDER_TYPE_DEST].primary_vlan_tag,
+				       pon_in_vlan_tag[ECM_TRACKER_SENDER_TYPE_DEST].secondary_vlan_tag))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_eg_vlan_action_reply", "%s",
+				       ecm_front_end_common_pon_eg_vlan_action_to_string(pon_eg_vlan_action[ECM_TRACKER_SENDER_TYPE_DEST])))) {
+		return result;
+	}
+	if ((result = ecm_state_write(sfi, "pon_eg_vlan_tag_reply", "primary: %x, secondary: %x",
+				       pon_eg_vlan_tag[ECM_TRACKER_SENDER_TYPE_DEST].primary_vlan_tag,
+				       pon_eg_vlan_tag[ECM_TRACKER_SENDER_TYPE_DEST].secondary_vlan_tag))) {
+		return result;
+	}
+#endif
+
 #ifdef ECM_FRONT_END_SFE_ENABLE
 	uint16_t sfe_fail_reason = (0x7FFF & atomic64_read(&feci->sfe_accel_fail_reason));
 	bool sfe_ae_failure = atomic64_read(&feci->sfe_accel_fail_reason) >> ECM_FRONT_END_FAIL_REASON_SHIFT;
@@ -631,6 +1052,26 @@ int ecm_front_end_common_connection_state_get(struct ecm_front_end_connection_in
 #endif
 
 	return ecm_state_prefix_remove(sfi);
+}
+#endif
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+/*
+ * ecm_front_end_common_connection_pon_state_update()
+ *	Record the PON/OMCI plugin's queried VLAN action state on the connection.
+ *	Caller must pass a fresh (zero-initialized) action when the query did not succeed.
+ */
+void ecm_front_end_common_connection_pon_state_update(struct ecm_front_end_connection_instance *feci,
+						       ecm_tracker_sender_type_t sender,
+						       struct nss_pon_action *action)
+{
+	spin_lock_bh(&feci->lock);
+	feci->pon_accel_allowed[sender] = action->accel_allowed;
+	feci->pon_eg_vlan_action[sender] = action->eg_vlan_action;
+	feci->pon_in_vlan_action[sender] = action->in_vlan_action;
+	feci->pon_eg_vlan_tag[sender] = action->eg_vlan_tag;
+	feci->pon_in_vlan_tag[sender] = action->in_vlan_tag;
+	spin_unlock_bh(&feci->lock);
 }
 #endif
 
@@ -1445,6 +1886,13 @@ static struct ctl_table ecm_front_end_sysctl_tbl[] = {
 		.proc_handler	= &ecm_front_end_esp_spi_passthrough_enable_handler,
 	},
 #endif
+	{
+		.procname	= "sixth_tuple_mode",
+		.data		= &ecm_sixth_tuple_mode,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
 };
 
 /*
@@ -2091,21 +2539,24 @@ static bool ecm_front_end_common_check_if_vap(int32_t interface_num)
 }
 
 /*
- * ecm_front_end_common_check_dl_vp_qdisc
- *	Returns true if the interface is part of DL VP qdisc
+ * ecm_front_end_common_check_wifi_qdisc
+ *	Returns true if the interface is part of VP/DS qdisc
  */
-bool ecm_front_end_common_check_dl_vp_qdisc(int32_t interface_num)
+bool ecm_front_end_common_check_wifi_qdisc(int32_t interface_num)
 {
 	int32_t ppe_id;
+	enum ppe_drv_port_user_type user_type;
 
 	/*
 	 * If the bottom interface is a wifi interface
-	 * and the flow is offloaded to VP i.e
-	 * flow is a VP Downlink flow.
+	 * and the flow is offloaded to VP/DS i.e
+	 * flow is a VP/DS Downlink flow.
 	 */
 	if (ecm_front_end_common_check_if_vap(interface_num)) {
 		ppe_id = ecm_ppe_common_get_ae_iface_id_by_netdev_id(interface_num);
-		if (ppe_drv_iface_check_if_vp_flow(ppe_id)) {
+		user_type = ppe_drv_iface_get_port_user_type(ppe_id);
+		if (user_type == PPE_DRV_PORT_USER_TYPE_ACTIVE_VP ||
+				user_type == PPE_DRV_PORT_USER_TYPE_DS) {
 			return true;
 		}
 	}
@@ -2182,6 +2633,72 @@ bool ecm_front_end_common_intf_qdisc_check(int32_t interface_num, bool *is_ppeq)
 	DEBUG_WARN("%px Qdisc is not present for device[%s]\n", dev, dev->name);
 	dev_put(dev);
 	return false;
+}
+
+/*
+ * ecm_front_end_common_int_pri_get()
+ *	Derives int_pri for a qos_tag on the given egress interface, if that
+ *	interface has a PPE qdisc configured.
+ */
+uint8_t ecm_front_end_common_int_pri_get(int32_t egress_ifnum, uint32_t qos_tag, uint8_t default_int_pri)
+{
+#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
+	bool is_ppeq = false;
+	struct net_device *dev;
+	uint8_t int_pri;
+
+	if (!ecm_front_end_common_intf_qdisc_check(egress_ifnum, &is_ppeq) || !is_ppeq) {
+		return default_int_pri;
+	}
+
+	dev = dev_get_by_index(&init_net, egress_ifnum);
+	if (!dev) {
+		DEBUG_INFO("device-ifindex[%d] is not present\n", egress_ifnum);
+		return default_int_pri;
+	}
+
+	int_pri = ppe_drv_qos_int_pri_get(dev, qos_tag);
+	dev_put(dev);
+
+	return int_pri;
+#else
+	return default_int_pri;
+#endif
+}
+
+/*
+ * ecm_front_end_common_update_int_pri()
+ *	Map int_pri with correct qos_tag for flow/return direction.
+ */
+void ecm_front_end_common_update_int_pri(struct ecm_db_connection_instance *ci, struct sk_buff *skb,
+		ecm_tracker_sender_type_t sender, uint32_t flow_qos_tag, uint32_t return_qos_tag)
+{
+	struct ecm_db_iface_instance *ifaces[ECM_DB_IFACE_HEIRARCHY_MAX];
+	int32_t ifaces_first;
+	int32_t egress_ifnum;
+	uint32_t qos_tag;
+
+	if (sender == ECM_TRACKER_SENDER_TYPE_SRC) {
+		/*
+		 * Flow direction traffic egresses via the TO-side interface.
+		 */
+		ifaces_first = ecm_db_connection_interfaces_get_and_ref(ci, ifaces, ECM_DB_OBJ_DIR_TO);
+		qos_tag = flow_qos_tag;
+	} else {
+		/*
+		 * Return direction traffic egresses via the FROM-side interface.
+		 */
+		ifaces_first = ecm_db_connection_interfaces_get_and_ref(ci, ifaces, ECM_DB_OBJ_DIR_FROM);
+		qos_tag = return_qos_tag;
+	}
+
+	if (ifaces_first == ECM_DB_IFACE_HEIRARCHY_MAX) {
+		return;
+	}
+
+	egress_ifnum = ecm_db_iface_interface_identifier_get(ifaces[ifaces_first]);
+	skb->int_pri = ecm_front_end_common_int_pri_get(egress_ifnum, qos_tag, skb->int_pri);
+	ecm_db_connection_interfaces_deref(ifaces, ifaces_first);
 }
 
 #ifdef ECM_FRONT_END_FSE_ENABLE

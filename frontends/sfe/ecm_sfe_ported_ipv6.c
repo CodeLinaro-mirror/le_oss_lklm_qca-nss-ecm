@@ -83,6 +83,11 @@
 #include "ecm_sfe_common.h"
 #include "ecm_front_end_common.h"
 #include "ecm_sfe_stats_v6.h"
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+#include <ppe_drv.h>
+#include <ppe_drv_port.h>
+#include "nss_pon_plugin_public.h"
+#endif
 
 static int ecm_sfe_ported_ipv6_accelerated_count[ECM_FRONT_END_PORTED_PROTO_MAX] = {0};
 						/* Array of Number of TCP and UDP connections currently offloaded */
@@ -507,17 +512,129 @@ release:
 	ecm_db_connection_deref(ci);
 }
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+/*
+ * ecm_sfe_ported_ipv6_pon_direction_get()
+ *	Derive the topological PON/UNI direction of a flow from which side(s)
+ *	(if any) face the PON/UNI boundary.
+ */
+static nss_pon_flow_direction_t ecm_sfe_ported_ipv6_pon_direction_get(bool from_iface_is_pon, bool to_iface_is_pon,
+		int32_t from_sfe_iface_id, int32_t to_sfe_iface_id)
+{
+	if (from_iface_is_pon) {
+		DEBUG_TRACE("PON direction: PON_TO_UNI, from_sfe_iface_id=%d, to_sfe_iface_id=%d\n",
+				from_sfe_iface_id, to_sfe_iface_id);
+		return NSS_PON_FLOW_DIRECTION_PON_TO_UNI;
+	}
+
+	if (to_iface_is_pon) {
+		DEBUG_TRACE("PON direction: UNI_TO_PON, from_sfe_iface_id=%d, to_sfe_iface_id=%d\n",
+				from_sfe_iface_id, to_sfe_iface_id);
+		return NSS_PON_FLOW_DIRECTION_UNI_TO_PON;
+	}
+
+	DEBUG_TRACE("PON direction: UNI_TO_UNI, from_sfe_iface_id=%d, to_sfe_iface_id=%d\n",
+			from_sfe_iface_id, to_sfe_iface_id);
+	return NSS_PON_FLOW_DIRECTION_UNI_TO_UNI;
+}
+
+/*
+ * ecm_sfe_ported_ipv6_pon_vlan_tag_get()
+ *	Derive the VLAN tag(s) already present on a flow from its interface hierarchy.
+ *
+ * Mirrors the primary/secondary VLAN classification done for nircm at
+ * connection accelerate() time, but reads directly from the interface
+ * hierarchy since a rule update has no nircm to source tags from.
+ */
+static void ecm_sfe_ported_ipv6_pon_vlan_tag_get(struct ecm_db_iface_instance *ifaces[],
+		int32_t ifaces_first, struct nss_pon_vlan_rule *vlan_tag)
+{
+	int32_t list_index;
+	int32_t vlan_count = 0;
+
+	vlan_tag->primary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+	vlan_tag->secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+
+	for (list_index = ifaces_first; list_index < ECM_DB_IFACE_HEIRARCHY_MAX; list_index++) {
+		struct ecm_db_iface_instance *ii = ifaces[list_index];
+		struct ecm_db_interface_info_vlan vlan_info;
+		uint32_t vlan_value;
+
+		if (ecm_db_iface_type_get(ii) != ECM_DB_IFACE_TYPE_VLAN) {
+			continue;
+		}
+
+		ecm_db_iface_vlan_info_get(ii, &vlan_info);
+		vlan_value = ((vlan_info.vlan_tpid << 16) | vlan_info.vlan_tag);
+
+		if (vlan_count == 0) {
+			vlan_tag->primary_vlan_tag = vlan_value;
+		} else {
+			vlan_tag->secondary_vlan_tag = vlan_value;
+		}
+		vlan_count++;
+
+		if (vlan_count == 2) {
+			break;
+		}
+	}
+}
+
+/*
+ * ecm_sfe_ported_ipv6_pon_vlan_tag_from_skb()
+ *	Derive the primary VLAN tag already on a bridged packet directly from its skb.
+ *
+ */
+static void ecm_sfe_ported_ipv6_pon_vlan_tag_from_skb(struct sk_buff *skb, struct nss_pon_vlan_rule *vlan_tag)
+{
+	uint32_t primary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+
+	if (skb_vlan_tag_present(skb)) {
+		primary_vlan_tag = (ntohs(skb->vlan_proto) << 16) | (skb_vlan_tag_get(skb) & VLAN_VID_MASK);
+	}
+
+	vlan_tag->primary_vlan_tag = primary_vlan_tag;
+	vlan_tag->secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+}
+#endif
+
 /*
  * ecm_sfe_ported_ipv6_unidir_rule_update()
  *	Updates the frontend specifc data.
  */
 bool ecm_sfe_ported_ipv6_unidir_rule_update(struct ecm_db_connection_instance *ci,
-		struct ecm_classifier_process_response *pr, ecm_tracker_sender_type_t sender, struct sfe_ipv6_msg *msg)
+		struct ecm_classifier_process_response *pr, ecm_tracker_sender_type_t sender,
+		struct sk_buff *skb, struct sfe_ipv6_msg *msg)
 {
 	struct sfe_rule_update_msg *update_msg = &msg->msg.rule_update;
 	struct ecm_front_end_connection_instance *feci;
 	sfe_tx_status_t sfe_tx_status;
 	ip_addr_t addr;
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	struct nss_pon_plugin_query_info info = {0};
+	struct nss_pon_action action = {0};
+	struct nss_pon_vlan_rule egress_vlan_tag = {0};
+	bool pon_query_ret;
+	struct ecm_db_iface_instance *from_ifaces[ECM_DB_IFACE_HEIRARCHY_MAX];
+	struct ecm_db_iface_instance *to_ifaces[ECM_DB_IFACE_HEIRARCHY_MAX];
+	struct ecm_db_iface_instance *from_sfe_iface;
+	struct ecm_db_iface_instance *to_sfe_iface;
+	int32_t from_ifaces_first;
+	int32_t to_ifaces_first;
+	int32_t from_sfe_iface_id;
+	int32_t to_sfe_iface_id;
+	ip_addr_t src_ip, dest_ip, src_nat_ip, dest_nat_ip;
+	uint8_t dest_mac_xlate[ETH_ALEN];
+	ecm_db_direction_t ecm_dir;
+	bool from_iface_is_pon;
+	bool to_iface_is_pon;
+	ecm_db_obj_dir_t flow_dir;
+	ecm_db_obj_dir_t return_dir;
+	ecm_db_obj_dir_t flow_dir_nat;
+	ecm_db_obj_dir_t return_dir_nat;
+	ecm_db_obj_dir_t iface_flow_dir;
+	ecm_db_obj_dir_t iface_return_dir;
+#endif
 
 	if (sender == ecm_db_connection_accel_sender_get(ci)) {
 		DEBUG_WARN("%px: This direction packet is already accelerated.\n", ci);
@@ -549,12 +666,37 @@ bool ecm_sfe_ported_ipv6_unidir_rule_update(struct ecm_db_connection_instance *c
 		update_msg->info.unidir.update_dir = SFE_FLOW_RULE_DIRECTION_RETURN;
 	}
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	/*
+	 * Select the ECM DB directions that correspond to "flow"/"return" for
+	 * this update, so the PON query info below reflects this direction
+	 * rather than always being FROM/TO_NAT-oriented.
+	 */
+	if (sender == ECM_TRACKER_SENDER_TYPE_SRC) {
+		flow_dir = ECM_DB_OBJ_DIR_FROM;
+		return_dir = ECM_DB_OBJ_DIR_TO_NAT;
+		flow_dir_nat = ECM_DB_OBJ_DIR_FROM_NAT;
+		return_dir_nat = ECM_DB_OBJ_DIR_TO;
+		iface_flow_dir = ECM_DB_OBJ_DIR_FROM;
+		iface_return_dir = ECM_DB_OBJ_DIR_TO;
+	} else {
+		flow_dir = ECM_DB_OBJ_DIR_TO_NAT;
+		return_dir = ECM_DB_OBJ_DIR_FROM;
+		flow_dir_nat = ECM_DB_OBJ_DIR_TO;
+		return_dir_nat = ECM_DB_OBJ_DIR_FROM_NAT;
+		iface_flow_dir = ECM_DB_OBJ_DIR_TO;
+		iface_return_dir = ECM_DB_OBJ_DIR_FROM;
+	}
+#endif
+
 	/*
 	 * Set up the flow and return qos tags
 	 */
 	if (pr->process_actions & ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG) {
 		update_msg->info.unidir.qos.flow_qos_tag = (uint32_t)pr->flow_qos_tag;
 		update_msg->info.unidir.qos.return_qos_tag = (uint32_t)pr->return_qos_tag;
+		update_msg->info.unidir.qos.flow_int_pri = (uint8_t)pr->flow_int_pri;
+		update_msg->info.unidir.qos.return_int_pri = (uint8_t)pr->return_int_pri;
 		update_msg->flags |= SFE_UPDATE_RULE_QOS_VALID;
 	}
 
@@ -566,6 +708,251 @@ bool ecm_sfe_ported_ipv6_unidir_rule_update(struct ecm_db_connection_instance *c
 		update_msg->info.unidir.dscp.return_dscp =  pr->return_dscp;
 		update_msg->flags |= SFE_UPDATE_RULE_DSCP_VALID;
 	}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	/*
+	 * Query the PON/OMCI driver for this direction's own acceleration decision.
+	 * The two directions of a uni-directionally accelerated connection can
+	 * traverse different interfaces/MACs/NAT-xlate state, so this direction's
+	 * tuple/conn_rule must be derived fresh here rather than reusing the
+	 * decision obtained for the other direction at accelerate() time.
+	 */
+	if (ppe_drv_is_pon_enable() && nss_pon_plugin_is_registered()) {
+		from_ifaces_first = ecm_db_connection_interfaces_get_and_ref(ci, from_ifaces, iface_flow_dir);
+		to_ifaces_first = ecm_db_connection_interfaces_get_and_ref(ci, to_ifaces, iface_return_dir);
+		if ((from_ifaces_first == ECM_DB_IFACE_HEIRARCHY_MAX) || (to_ifaces_first == ECM_DB_IFACE_HEIRARCHY_MAX)) {
+			DEBUG_WARN("%px: PON/OMCI query skipped - no interfaces in hierarchy.\n", ci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto pon_query_done;
+		}
+
+		/*
+		 * Resolve the SFE interface IDs for the flow/return interfaces
+		 */
+		from_sfe_iface = from_ifaces[from_ifaces_first];
+		to_sfe_iface = to_ifaces[to_ifaces_first];
+		from_sfe_iface_id = ecm_db_iface_interface_identifier_get(from_sfe_iface);
+		to_sfe_iface_id = ecm_db_iface_interface_identifier_get(to_sfe_iface);
+
+		/*
+		 * Basic query context - the skb that triggered this update and
+		 * whether the flow is IPv6/routed.
+		 */
+		info.skb = skb;
+		info.is_v6 = true;
+		info.is_routed = ecm_db_connection_is_routed_get(ci);
+
+		/*
+		 * Pre-translation tuple - protocol, addresses and ports as seen
+		 * on the wire for this flow (FROM / TO_NAT).
+		 */
+		info.v6.tuple.protocol = (u8)ecm_db_connection_protocol_get(ci);
+
+		ecm_db_connection_address_get(ci, flow_dir, src_ip);
+		ECM_IP_ADDR_TO_SFE_IPV6_ADDR(info.v6.tuple.flow_ip, src_ip);
+		ecm_db_connection_address_get(ci, return_dir, dest_ip);
+		ECM_IP_ADDR_TO_SFE_IPV6_ADDR(info.v6.tuple.return_ip, dest_ip);
+
+		info.v6.tuple.flow_ident = htons(ecm_db_connection_port_get(ci, flow_dir));
+		info.v6.tuple.return_ident = htons(ecm_db_connection_port_get(ci, return_dir));
+
+		/*
+		 * Interface numbers for the flow/return direction, including the
+		 * top-most interface in each hierarchy.
+		 */
+		info.v6.conn_rule.flow_interface_num = from_sfe_iface_id;
+		info.v6.conn_rule.return_interface_num = to_sfe_iface_id;
+		info.v6.conn_rule.flow_top_interface_num = ecm_db_iface_interface_identifier_get(from_ifaces[ECM_DB_IFACE_HEIRARCHY_MAX - 1]);
+		info.v6.conn_rule.return_top_interface_num = ecm_db_iface_interface_identifier_get(to_ifaces[ECM_DB_IFACE_HEIRARCHY_MAX - 1]);
+
+		/*
+		 * Post-translation addresses and ports (FROM_NAT / TO) - these
+		 * differ from the tuple above whenever the connection is NAT'd.
+		 */
+		ecm_db_connection_address_get(ci, flow_dir_nat, src_nat_ip);
+		ECM_IP_ADDR_TO_SFE_IPV6_ADDR(info.v6.conn_rule.flow_ip_xlate, src_nat_ip);
+		ecm_db_connection_address_get(ci, return_dir_nat, dest_nat_ip);
+		ECM_IP_ADDR_TO_SFE_IPV6_ADDR(info.v6.conn_rule.return_ip_xlate, dest_nat_ip);
+		info.v6.conn_rule.flow_ident_xlate = htons(ecm_db_connection_port_get(ci, flow_dir_nat));
+		info.v6.conn_rule.return_ident_xlate = htons(ecm_db_connection_port_get(ci, return_dir_nat));
+
+		/*
+		 * MAC addresses for the flow/return nodes.
+		 */
+		ecm_db_connection_node_address_get(ci, flow_dir, (uint8_t *)info.v6.conn_rule.flow_mac);
+		ecm_db_connection_node_address_get(ci, return_dir, (uint8_t *)info.v6.conn_rule.return_mac);
+
+		/*
+		 * For a routed connection the destination node is reached via its
+		 * own (translated) MAC; for a bridged connection it is the same as
+		 * return_mac above.
+		 */
+		if (info.is_routed) {
+			ecm_db_connection_node_address_get(ci, return_dir_nat, dest_mac_xlate);
+		} else {
+			memcpy(dest_mac_xlate, (uint8_t *)info.v6.conn_rule.return_mac, ETH_ALEN);
+		}
+
+		ecm_dir = ecm_db_connection_direction_get(ci);
+		if ((ecm_dir == ECM_DB_DIRECTION_INGRESS_NAT) || (ecm_dir == ECM_DB_DIRECTION_EGRESS_NAT) || (ecm_dir == ECM_DB_DIRECTION_HAIRPIN_NAT)) {
+			memcpy(info.v6.conn_rule.return_mac, dest_mac_xlate, ETH_ALEN);
+		}
+
+		/*
+		 * This is a rule update, not a fresh create - there is no nircm to
+		 * source existing VLAN tags from, so derive them directly from the
+		 * flow-side interface hierarchy (mirrors nircm->vlan_primary/secondary
+		 * _rule.ingress_vlan_tag as set at accelerate() time).
+		 */
+		ecm_sfe_ported_ipv6_pon_vlan_tag_get(from_ifaces, from_ifaces_first, &info.vlan_tag);
+
+		/*
+		 * Bridging has no VLAN netdev to walk for PON either, but the skb
+		 * still carries the real tag here - prefer it over the hierarchy
+		 * walk above for this case.
+		 */
+		if (!info.is_routed) {
+			ecm_sfe_ported_ipv6_pon_vlan_tag_from_skb(skb, &info.vlan_tag);
+		}
+
+		/*
+		 * Same derivation, but for the return-side interface hierarchy - used
+		 * only for reporting the egress tag actually in the rule below, since
+		 * the PON/OMCI query itself has no egress-tag input field.
+		 */
+		ecm_sfe_ported_ipv6_pon_vlan_tag_get(to_ifaces, to_ifaces_first, &egress_vlan_tag);
+
+		from_iface_is_pon = ecm_sfe_common_iface_is_pon(from_ifaces, from_ifaces_first, from_sfe_iface_id);
+		to_iface_is_pon = ecm_sfe_common_iface_is_pon(to_ifaces, to_ifaces_first, to_sfe_iface_id);
+		info.direction = ecm_sfe_ported_ipv6_pon_direction_get(from_iface_is_pon, to_iface_is_pon,
+				from_sfe_iface_id, to_sfe_iface_id);
+
+		DEBUG_TRACE("%px: PON query info dump (update):\n"
+			   "  is_v6: %d, is_routed: %d, direction: %d\n"
+			   "  v6.tuple: flow_ip: %pI6n:%u, return_ip: %pI6n:%u, protocol: %u\n"
+			   "  v6.conn_rule: flow_mac: %pM, return_mac: %pM\n"
+			   "  v6.conn_rule: flow_if: %d, return_if: %d, flow_top_if: %d, return_top_if: %d\n"
+			   "  v6.conn_rule: flow_ip_xlate: %pI6n:%u, return_ip_xlate: %pI6n:%u\n"
+			   "  vlan_tag: primary: %x, secondary: %x\n",
+			   ci,
+			   info.is_v6, info.is_routed, info.direction,
+			   info.v6.tuple.flow_ip, ntohs(info.v6.tuple.flow_ident),
+			   info.v6.tuple.return_ip, ntohs(info.v6.tuple.return_ident),
+			   info.v6.tuple.protocol,
+			   info.v6.conn_rule.flow_mac, info.v6.conn_rule.return_mac,
+			   info.v6.conn_rule.flow_interface_num, info.v6.conn_rule.return_interface_num,
+			   info.v6.conn_rule.flow_top_interface_num, info.v6.conn_rule.return_top_interface_num,
+			   info.v6.conn_rule.flow_ip_xlate, ntohs(info.v6.conn_rule.flow_ident_xlate),
+			   info.v6.conn_rule.return_ip_xlate, ntohs(info.v6.conn_rule.return_ident_xlate),
+			   info.vlan_tag.primary_vlan_tag, info.vlan_tag.secondary_vlan_tag);
+
+		pon_query_ret = nss_pon_plugin_query(&info, &action);
+
+		if (!pon_query_ret || !action.accel_allowed) {
+			DEBUG_WARN("%px: PON/OMCI denied acceleration for this direction update.\n", ci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			ecm_front_end_connection_deref(feci);
+			return false;
+		}
+
+		/*
+		 * Unlike nircm at accelerate() time, update_msg is zero-initialized, so an
+		 * unset tag defaults to 0 rather than SFE_VLAN_ID_NOT_CONFIGURED. SFE treats
+		 * 0 as a real VID and would push a bogus second VLAN header for any tag left
+		 * unset below, corrupting the frame - so every tag must be seeded here first,
+		 * from the real interface-hierarchy-walked values above rather than an
+		 * unconditional "not configured".
+		 */
+		update_msg->info.unidir.vlan_primary_rule.ingress_vlan_tag = info.vlan_tag.primary_vlan_tag;
+		update_msg->info.unidir.vlan_primary_rule.egress_vlan_tag = egress_vlan_tag.primary_vlan_tag;
+		update_msg->info.unidir.vlan_secondary_rule.ingress_vlan_tag = info.vlan_tag.secondary_vlan_tag;
+		update_msg->info.unidir.vlan_secondary_rule.egress_vlan_tag = egress_vlan_tag.secondary_vlan_tag;
+
+		/*
+		 * The ingress-agnostic decision is PON/OMCI driver's call, it may know things
+		 * about the ONU/OLT-side tagging that this connection's routed/bridged status alone
+		 * doesn't capture.
+		 */
+		switch (action.in_vlan_action) {
+		case NSS_PON_INGRESS_VLAN_MATCH_AGNOSTIC:
+			/*
+			 * Agnostic matching is the driver's call, but the reported tag
+			 * should still reflect whatever the hierarchy walk/seed above
+			 * actually put in the rule.
+			 */
+			action.in_vlan_tag.primary_vlan_tag = info.vlan_tag.primary_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = info.vlan_tag.secondary_vlan_tag;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_INGRESS_AGNOSTIC;
+			break;
+		case NSS_PON_INGRESS_VLAN_MATCH_SINGLE:
+			update_msg->info.unidir.vlan_primary_rule.ingress_vlan_tag = action.in_vlan_tag.primary_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_VALID;
+			break;
+		case NSS_PON_INGRESS_VLAN_MATCH_DOUBLE:
+			update_msg->info.unidir.vlan_primary_rule.ingress_vlan_tag = action.in_vlan_tag.primary_vlan_tag;
+			update_msg->info.unidir.vlan_secondary_rule.ingress_vlan_tag = action.in_vlan_tag.secondary_vlan_tag;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_VALID;
+			break;
+		default:
+			/*
+			 * The PON/OMCI driver had nothing to say - report whatever the
+			 * interface hierarchy walk above actually put in the rule.
+			 */
+			action.in_vlan_tag.primary_vlan_tag = update_msg->info.unidir.vlan_primary_rule.ingress_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = update_msg->info.unidir.vlan_secondary_rule.ingress_vlan_tag;
+			break;
+		}
+
+		switch (action.eg_vlan_action) {
+		case NSS_PON_EGRESS_VLAN_ACTION_UNTAG:
+			/*
+			 * egress_vlan_tag == SFE_VLAN_ID_NOT_CONFIGURED is SFE's actual
+			 * "insert no tag in this slot" instruction, not a pass-through -
+			 * so untagging must be requested explicitly rather than left as
+			 * a no-op, which would otherwise inherit whatever egress tag was
+			 * set by the VLAN interface hierarchy walk earlier in this function.
+			 */
+			update_msg->info.unidir.vlan_primary_rule.egress_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			update_msg->info.unidir.vlan_secondary_rule.egress_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			action.eg_vlan_tag.primary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			action.eg_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_VALID;
+			break;
+		case NSS_PON_EGRESS_VLAN_ACTION_SINGLE:
+			update_msg->info.unidir.vlan_primary_rule.egress_vlan_tag = action.eg_vlan_tag.primary_vlan_tag;
+			action.eg_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_VALID;
+			break;
+		case NSS_PON_EGRESS_VLAN_ACTION_DOUBLE:
+			update_msg->info.unidir.vlan_primary_rule.egress_vlan_tag = action.eg_vlan_tag.primary_vlan_tag;
+			update_msg->info.unidir.vlan_secondary_rule.egress_vlan_tag = action.eg_vlan_tag.secondary_vlan_tag;
+			update_msg->flags |= SFE_UPDATE_RULE_VLAN_VALID;
+			break;
+		default:
+			/*
+			 * No explicit driver decision (including the agnostic case, which has
+			 * no dedicated SFE egress flag) - report whatever the hierarchy walk/
+			 * seed above actually put in the rule.
+			 */
+			action.eg_vlan_tag.primary_vlan_tag = update_msg->info.unidir.vlan_primary_rule.egress_vlan_tag;
+			action.eg_vlan_tag.secondary_vlan_tag = update_msg->info.unidir.vlan_secondary_rule.egress_vlan_tag;
+			break;
+		}
+
+		/*
+		 * Refresh the reported PON state now that the default cases above may have
+		 * corrected the tag values used to build this rule.
+		 */
+		ecm_front_end_common_connection_pon_state_update(feci, sender, &action);
+
+		ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+		ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+	}
+pon_query_done:
+#endif
 
 	sfe_tx_status = sfe_ipv6_tx(NULL, msg);
 
@@ -617,15 +1004,24 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	struct sfe_ipv6_msg *nim;
 	struct sfe_ipv6_rule_create_msg *nircm;
 	struct ecm_classifier_instance *assignments[ECM_CLASSIFIER_TYPES];
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	struct nss_pon_plugin_query_info info;
+	struct nss_pon_action action = {0};
+	bool pon_query_ret;
+	bool from_iface_is_pon;
+	bool to_iface_is_pon;
+#endif
 	int aci_index;
 	int assignment_count;
 	sfe_tx_status_t sfe_tx_status;
 	int32_t list_index;
 	int32_t interface_type_counts[ECM_DB_IFACE_TYPE_COUNT];
+#ifdef ECM_INTERFACE_IPSEC_ENABLE
+	enum ecm_xfrm_flow_type flow_type __maybe_unused;
+	bool inner_accel __maybe_unused = false;
+	bool outer_accel __maybe_unused = false;
+#endif /* ECM_INTERFACE_IPSEC_ENABLE */
 	bool rule_invalid;
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-	bool is_ppeq = false;
-#endif
 	ip_addr_t src_ip;
 	ip_addr_t dest_ip;
 	ip_addr_t src_nat_ip;
@@ -639,6 +1035,9 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 	ecm_sfe_common_l2_accel_check_callback_t l2_accel_check;
 #ifdef ECM_FRONT_END_PPE_ENABLE
 	int vp;
+#endif
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	int veip_iface_id;
 #endif
 	DEBUG_CHECK_MAGIC(feci, ECM_FRONT_END_CONNECTION_INSTANCE_MAGIC, "%px: magic failed", feci);
 
@@ -1011,6 +1410,15 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_DECAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_FLOW_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
+
 			DEBUG_TRACE("%px: PPPoE - session: %x, mac: %pM\n", feci,
 					nircm->pppoe_rule.flow_pppoe_session_id,
 					nircm->pppoe_rule.flow_pppoe_remote_mac);
@@ -1043,6 +1451,20 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 				dev_put(vlan_in_dev);
 				vlan_in_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device in the return
+			 * direction, SFE needs the VEIP interface so its transmit path
+			 * can offload via the VEIP GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -1426,6 +1848,15 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_ENCAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_RETURN_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
+
 			DEBUG_TRACE("%px: PPPoE - session: %x, mac: %pM\n", feci,
 				    nircm->pppoe_rule.return_pppoe_session_id,
 				    nircm->pppoe_rule.return_pppoe_remote_mac);
@@ -1458,6 +1889,20 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 				dev_put(vlan_out_dev);
 				vlan_out_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device, SFE needs the
+			 * VEIP interface so its transmit path can offload via the VEIP
+			 * GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -1519,6 +1964,23 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 		case ECM_DB_IFACE_TYPE_IPSEC_TUNNEL:
 #ifdef ECM_INTERFACE_IPSEC_ENABLE
 			DEBUG_TRACE("%px: IPSEC\n", feci);
+
+			if (ecm_front_end_is_xfrm_transport_inner(skb)) {
+				/*
+				 * Set the SFE valid flag for frag offload if inline fragmentation has to be skipped
+				 */
+				nircm->valid_flags |= SFE_RULE_CREATE_SKIP_FRAG_OFFLOAD_VALID;
+			}
+
+			/*
+			 * Check for IPsec inner / outer acceleration
+			 */
+			flow_type = ecm_front_end_xfrm_flow_accel_check(skb, &inner_accel, &outer_accel);
+			if ((flow_type == ECM_XFRM_FLOW_INNER) && inner_accel) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_TUN_VP;
+				DEBUG_TRACE("%px: IPsec inner flow - setting FLOW_DEST_TUN_VP\n", feci);
+			}
+
 			if (interface_type_counts[ii_type] != 0) {
 				/*
 				 * Can only support one ipsec
@@ -1674,20 +2136,6 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 		nircm->qos_rule.return_qos_tag = (uint32_t)pr->return_qos_tag;
 		nircm->qos_rule.flow_int_pri = (uint8_t)pr->flow_int_pri;
 		nircm->qos_rule.return_int_pri = (uint8_t)pr->return_int_pri;
-
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-		if (ecm_front_end_common_intf_qdisc_check(to_sfe_iface_id, &is_ppeq)
-				&& is_ppeq) {
-			nircm->qos_rule.flow_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net, to_sfe_iface_id),
-				       pr->flow_qos_tag);
-		}
-
-		if (ecm_front_end_common_intf_qdisc_check(from_sfe_iface_id, &is_ppeq)
-				&& is_ppeq) {
-			nircm->qos_rule.return_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net, from_sfe_iface_id),
-					pr->return_qos_tag);
-		}
-#endif
 
 		nircm->valid_flags |= SFE_RULE_CREATE_QOS_VALID;
 	}
@@ -2147,6 +2595,199 @@ static void ecm_sfe_ported_ipv6_connection_accelerate(struct ecm_front_end_conne
 		* Setup WiFi non default TID queues for both flow and return directions
 		*/
 		ecm_sfe_ported_ipv6_wifi_flowq_setup(ci, pr, nircm, sender);
+	}
+#endif
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	/*
+	 * Query the PON/OMCI driver once per new flow for its acceleration
+	 * decision now that nircm is fully built, and fold the decision into
+	 * nircm before it is pushed to SFE below.
+	 */
+	if (ppe_drv_is_pon_enable() && nss_pon_plugin_is_registered()) {
+		info.skb = skb;
+		info.is_v6 = true;
+		info.is_routed = !!(nircm->rule_flags & SFE_RULE_CREATE_FLAG_ROUTED);
+
+		info.v6.tuple.flow_ip[0] = nircm->tuple.flow_ip[0];
+		info.v6.tuple.flow_ip[1] = nircm->tuple.flow_ip[1];
+		info.v6.tuple.flow_ip[2] = nircm->tuple.flow_ip[2];
+		info.v6.tuple.flow_ip[3] = nircm->tuple.flow_ip[3];
+		info.v6.tuple.return_ip[0] = nircm->tuple.return_ip[0];
+		info.v6.tuple.return_ip[1] = nircm->tuple.return_ip[1];
+		info.v6.tuple.return_ip[2] = nircm->tuple.return_ip[2];
+		info.v6.tuple.return_ip[3] = nircm->tuple.return_ip[3];
+		info.v6.tuple.flow_ident = nircm->tuple.flow_ident;
+		info.v6.tuple.return_ident = nircm->tuple.return_ident;
+		info.v6.tuple.protocol = nircm->tuple.protocol;
+
+		memcpy(info.v6.conn_rule.flow_mac, nircm->conn_rule.flow_mac, ETH_ALEN);
+		memcpy(info.v6.conn_rule.return_mac, nircm->conn_rule.return_mac, ETH_ALEN);
+		info.v6.conn_rule.flow_interface_num = nircm->conn_rule.flow_interface_num;
+		info.v6.conn_rule.return_interface_num = nircm->conn_rule.return_interface_num;
+		info.v6.conn_rule.flow_top_interface_num = nircm->conn_rule.flow_top_interface_num;
+		info.v6.conn_rule.return_top_interface_num = nircm->conn_rule.return_top_interface_num;
+		info.v6.conn_rule.flow_ip_xlate[0] = nircm->conn_rule.flow_ip_xlate[0];
+		info.v6.conn_rule.flow_ip_xlate[1] = nircm->conn_rule.flow_ip_xlate[1];
+		info.v6.conn_rule.flow_ip_xlate[2] = nircm->conn_rule.flow_ip_xlate[2];
+		info.v6.conn_rule.flow_ip_xlate[3] = nircm->conn_rule.flow_ip_xlate[3];
+		info.v6.conn_rule.return_ip_xlate[0] = nircm->conn_rule.return_ip_xlate[0];
+		info.v6.conn_rule.return_ip_xlate[1] = nircm->conn_rule.return_ip_xlate[1];
+		info.v6.conn_rule.return_ip_xlate[2] = nircm->conn_rule.return_ip_xlate[2];
+		info.v6.conn_rule.return_ip_xlate[3] = nircm->conn_rule.return_ip_xlate[3];
+		info.v6.conn_rule.flow_ident_xlate = nircm->conn_rule.flow_ident_xlate;
+		info.v6.conn_rule.return_ident_xlate = nircm->conn_rule.return_ident_xlate;
+
+		info.vlan_tag.primary_vlan_tag = nircm->vlan_primary_rule.ingress_vlan_tag;
+		info.vlan_tag.secondary_vlan_tag = nircm->vlan_secondary_rule.ingress_vlan_tag;
+
+		/*
+		 * Bridging has no VLAN netdev to walk for PON either, but the skb
+		 * still carries the real tag here - prefer it over the nircm-sourced
+		 * value above for this case.
+		 */
+		if (!info.is_routed) {
+			ecm_sfe_ported_ipv6_pon_vlan_tag_from_skb(skb, &info.vlan_tag);
+		}
+
+		/*
+		 * direction: which side of the flow (if any) faces the PON/UNI
+		 * boundary - either wrapped as a VEIP interface (flagged via
+		 * SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP for the 'from'
+		 * side, SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP for the 'to'
+		 * side, during the interface hierarchy walks above) or a bare
+		 * GEM port (e.g. port 6).
+		 */
+		from_iface_is_pon =
+				!!(nircm->rule_flags & SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP) ||
+				ecm_sfe_common_iface_is_pon(NULL, 0, from_sfe_iface_id);
+		to_iface_is_pon =
+				!!(nircm->rule_flags & SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP) ||
+				ecm_sfe_common_iface_is_pon(NULL, 0, to_sfe_iface_id);
+
+		info.direction = ecm_sfe_ported_ipv6_pon_direction_get(from_iface_is_pon, to_iface_is_pon,
+				from_sfe_iface_id, to_sfe_iface_id);
+
+		DEBUG_TRACE("%px: PON query info dump:\n"
+			   "  is_v6: %d, is_routed: %d, direction: %d\n"
+			   "  v6.tuple: flow_ip: %pI6n:%u, return_ip: %pI6n:%u, protocol: %u\n"
+			   "  v6.conn_rule: flow_mac: %pM, return_mac: %pM\n"
+			   "  v6.conn_rule: flow_if: %d, return_if: %d, flow_top_if: %d, return_top_if: %d\n"
+			   "  v6.conn_rule: flow_ip_xlate: %pI6n:%u, return_ip_xlate: %pI6n:%u\n"
+			   "  vlan_tag: primary: %x, secondary: %x\n",
+			   feci,
+			   info.is_v6, info.is_routed, info.direction,
+			   info.v6.tuple.flow_ip, ntohs(info.v6.tuple.flow_ident),
+			   info.v6.tuple.return_ip, ntohs(info.v6.tuple.return_ident),
+			   info.v6.tuple.protocol,
+			   info.v6.conn_rule.flow_mac, info.v6.conn_rule.return_mac,
+			   info.v6.conn_rule.flow_interface_num, info.v6.conn_rule.return_interface_num,
+			   info.v6.conn_rule.flow_top_interface_num, info.v6.conn_rule.return_top_interface_num,
+			   info.v6.conn_rule.flow_ip_xlate, ntohs(info.v6.conn_rule.flow_ident_xlate),
+			   info.v6.conn_rule.return_ip_xlate, ntohs(info.v6.conn_rule.return_ident_xlate),
+			   info.vlan_tag.primary_vlan_tag, info.vlan_tag.secondary_vlan_tag);
+
+		pon_query_ret = nss_pon_plugin_query(&info, &action);
+
+		if (!pon_query_ret || !action.accel_allowed) {
+			ecm_sfe_stats_v6_inc(feci, ECM_SFE_STATS_V6_EXCEPTION_PORTED, ECM_SFE_STATS_V6_EXCEPTION_PORTED_PON_ACCEL_DENIED);
+			DEBUG_INFO("%px: connection:%px PON/OMCI denied acceleration - aborting accel rule.\n", feci, feci->ci);
+			ecm_sfe_ipv6_accel_pending_clear(feci, ECM_FRONT_END_ACCELERATION_MODE_DECEL);
+			kfree(nim);
+			ecm_db_connection_deref(feci->ci);
+			return;
+		}
+
+		/*
+		 * The ingress-agnostic decision is now the PON/OMCI driver's call, not
+		 * ours to derive from is_routed/bridging - it may know things about the
+		 * ONU/OLT-side tagging that this connection's routed/bridged status alone
+		 * doesn't capture. When enforced, the driver's ingress tag(s) supersede
+		 * whatever this function derived from the local interface hierarchy above.
+		 */
+		switch (action.in_vlan_action) {
+		case NSS_PON_INGRESS_VLAN_MATCH_AGNOSTIC:
+			/*
+			 * Agnostic matching is the driver's call, but the reported tag
+			 * should still reflect whatever the interface hierarchy walk
+			 * above actually put in the rule.
+			 */
+			action.in_vlan_tag.primary_vlan_tag = info.vlan_tag.primary_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = info.vlan_tag.secondary_vlan_tag;
+			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_VLAN_INGRESS_AGNOSTIC;
+			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_VLAN_INGRESS_AGNOSTIC;
+			break;
+		case NSS_PON_INGRESS_VLAN_MATCH_SINGLE:
+			nircm->vlan_primary_rule.ingress_vlan_tag = action.in_vlan_tag.primary_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			nircm->valid_flags |= SFE_RULE_CREATE_VLAN_VALID;
+			break;
+		case NSS_PON_INGRESS_VLAN_MATCH_DOUBLE:
+			nircm->vlan_primary_rule.ingress_vlan_tag = action.in_vlan_tag.primary_vlan_tag;
+			nircm->vlan_secondary_rule.ingress_vlan_tag = action.in_vlan_tag.secondary_vlan_tag;
+			nircm->valid_flags |= SFE_RULE_CREATE_VLAN_VALID;
+			break;
+		default:
+			/*
+			 * The PON/OMCI driver had nothing to say - report whatever the
+			 * interface hierarchy walk above actually put in the rule.
+			 */
+			action.in_vlan_tag.primary_vlan_tag = nircm->vlan_primary_rule.ingress_vlan_tag;
+			action.in_vlan_tag.secondary_vlan_tag = nircm->vlan_secondary_rule.ingress_vlan_tag;
+			break;
+		}
+
+		/*
+		 * A PON port always requires transmission via the bottom interface, since SFE's
+		 * manual VLAN tag insertion/removal is only valid when transmitting directly to
+		 * the physical device. This must be set irrespective of the current vlan_action
+		 * result, as the interface selection cannot be changed later via a rule update.
+		 */
+		nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_FLOW_BOTTOM_INTERFACE;
+		nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_RETURN_BOTTOM_INTERFACE;
+
+		switch (action.eg_vlan_action) {
+		case NSS_PON_EGRESS_VLAN_ACTION_UNTAG:
+			/*
+			 * egress_vlan_tag == SFE_VLAN_ID_NOT_CONFIGURED is SFE's actual
+			 * "insert no tag in this slot" instruction, not a pass-through -
+			 * so untagging must be requested explicitly rather than left as
+			 * a no-op, which would otherwise inherit whatever egress tag was
+			 * set by the VLAN interface hierarchy walk earlier in this function.
+			 */
+			nircm->vlan_primary_rule.egress_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			nircm->vlan_secondary_rule.egress_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			action.eg_vlan_tag.primary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			action.eg_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			nircm->valid_flags |= SFE_RULE_CREATE_VLAN_VALID;
+			break;
+		case NSS_PON_EGRESS_VLAN_ACTION_SINGLE:
+			nircm->vlan_primary_rule.egress_vlan_tag = action.eg_vlan_tag.primary_vlan_tag;
+			action.eg_vlan_tag.secondary_vlan_tag = SFE_VLAN_ID_NOT_CONFIGURED;
+			nircm->valid_flags |= SFE_RULE_CREATE_VLAN_VALID;
+			break;
+		case NSS_PON_EGRESS_VLAN_ACTION_DOUBLE:
+			nircm->vlan_primary_rule.egress_vlan_tag = action.eg_vlan_tag.primary_vlan_tag;
+			nircm->vlan_secondary_rule.egress_vlan_tag = action.eg_vlan_tag.secondary_vlan_tag;
+			nircm->valid_flags |= SFE_RULE_CREATE_VLAN_VALID;
+			break;
+		default:
+			/*
+			 * The PON/OMCI driver had nothing to say - report whatever the
+			 * interface hierarchy walk above actually put in the rule.
+			 */
+			action.eg_vlan_tag.primary_vlan_tag = nircm->vlan_primary_rule.egress_vlan_tag;
+			action.eg_vlan_tag.secondary_vlan_tag = nircm->vlan_secondary_rule.egress_vlan_tag;
+			break;
+		}
+
+		/*
+		 * Refresh the reported PON state now that the default cases above may have
+		 * corrected the tag values used to build this rule. This create-rule path
+		 * only determines the flow/orig direction's decision - leave reply's
+		 * state alone until real reply-direction traffic independently queries it.
+		 */
+		ecm_front_end_common_connection_pon_state_update(feci, ECM_TRACKER_SENDER_TYPE_SRC, &action);
 	}
 #endif
 

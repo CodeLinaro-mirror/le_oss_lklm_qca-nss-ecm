@@ -10,6 +10,7 @@
 #include <linux/types.h>
 #include <linux/ip.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/skbuff.h>
 #include <linux/debugfs.h>
 #include <linux/string.h>
@@ -427,7 +428,7 @@ static void ecm_classfier_emesh_stc_mark_set(struct sp_rule *r)
 		uint8_t dmac[ETH_ALEN];
 		uint8_t smac[ETH_ALEN];
 		bool update_rule = false;
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 		bool is_mc_flow = false;
 #endif
 		struct ecm_classifier_emesh_sawf_flow_info sawf_flow_info = {0};
@@ -448,7 +449,7 @@ static void ecm_classfier_emesh_stc_mark_set(struct sp_rule *r)
 		else
 			sender = ECM_TRACKER_SENDER_TYPE_DEST;
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 		/*
 		 * Return here if the flow is multicast type.
 		 * We do not support multicast traffic in smart classifier type.
@@ -768,6 +769,7 @@ update_rule:
 		 * prioritization is handled by sp_mapdb_rule_apply_sawf call in the process function
 		 */
 		if (update_rule) {
+			msg->flags |= sender == ECM_TRACKER_SENDER_TYPE_SRC ? ECM_FRONT_END_PRIO_UPDATE_FLOW : ECM_FRONT_END_PRIO_UPDATE_RETURN;
 			feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_BI_DI_SAWF_QOS, msg);
 
 			/*
@@ -827,37 +829,17 @@ failed:
 				 return;
 			}
 		}
+
+		/*
+		 * fall through from not found ci.
+		 **/
+		if (!ci) {
+			return;
+		}
 		nci = ecm_db_connection_find_and_ref_hash_next(ci);
 		ecm_db_connection_deref(ci);
 		ci = nci;
 	} while (ci);
-
-failed:
-	if (r->classifier_type == SP_RULE_TYPE_SAWF_IFLI && !msg->status) {
-		DEBUG_TRACE("Notifying SPM to delete the rule: %px\n", r);
-		DEBUG_TRACE("src_mac: %pM, dst_mac: %pM, src_port: %d, dst_port: %d, ip_version_type: %d\n",
-				r->inner.sa, r->inner.da, r->inner.src_port,
-				r->inner.dst_port, r->inner.ip_version_type);
-		DEBUG_TRACE("protocol number: %d\n", r->inner.protocol_number);
-		DEBUG_TRACE("Source Interface: %s Destination Interface: %s \n", r->inner.src_iface, r->inner.dst_iface);
-		del_params.rule_id = r->id;
-		del_params.key = r->key;
-		if (msg->ip_version == 4) {
-			del_params.src_ip[0] = in->src_ipv4_addr;
-			del_params.dest_ip[0] = in->dst_ipv4_addr;
-			DEBUG_TRACE("src_ipv4: %pI4, dst_ipv4: %pI4\n", &r->inner.src_ipv4_addr, &r->inner.dst_ipv4_addr);
-		} else {
-			memcpy(del_params.src_ip, in->src_ipv6_addr, sizeof(uint32_t) * 4);
-			memcpy(del_params.dest_ip, in->dst_ipv6_addr, sizeof(uint32_t) * 4);
-			DEBUG_TRACE("src_ipv6: %pI6, dst_ipv6: %pI6\n", &r->inner.src_ipv6_addr, &r->inner.dst_ipv6_addr);
-		}
-
-		del_params.src_port = in->src_port;
-		del_params.dest_port = in->dst_port;
-		del_params.protocol = in->protocol_number;
-		del_params.ip_version = msg->ip_version;
-		sp_mapdb_ifli_rule_flush(&del_params);
-	}
 
 	return;
 }
@@ -1652,7 +1634,8 @@ static ecm_ae_classifier_result_t ecm_classifier_emesh_sawf_spm_ae2ecm_ae_flag_r
  */
 static void ecm_classifier_emesh_sawf_process_ae_type(struct ecm_classifier_instance *aci, struct ecm_front_end_connection_instance *feci,
 								enum sp_rule_ae_type flow_ae_type, enum sp_rule_ae_type return_ae_type,
-								struct ecm_tracker_ip_header *ip_hdr, struct sk_buff *skb)
+								struct ecm_tracker_ip_header *ip_hdr, struct sk_buff *skb,
+								uint8_t wifi_radio_version)
 {
 	struct ecm_classifier_emesh_sawf_instance *cemi;
 	ecm_ae_classifier_result_t return_ae_path = ecm_classifier_emesh_sawf_spm_ae2ecm_ae_flag_result(return_ae_type);
@@ -1665,11 +1648,19 @@ static void ecm_classifier_emesh_sawf_process_ae_type(struct ecm_classifier_inst
 	DEBUG_CHECK_MAGIC(cemi, ECM_CLASSIFIER_EMESH_INSTANCE_MAGIC, "%px: magic failed\n", cemi);
 
 	/*
-	 * If no ae type was selected from sawf rule match then select SFE as default ae.
+	 * If no ae type was selected from sawf rule match then select default ae.
+	 * For ipq52xx (ipq5200/ipq5210) and ipq96xx (ipq9650), select PPE as default ae.
+	 * For Wi-Fi 8 platforms, select PPE as default ae.
+	 * For other platforms, select SFE as default ae.
 	 */
 	if ((return_ae_path == ECM_AE_CLASSIFIER_RESULT_DONT_CARE) && (flow_ae_path == ECM_AE_CLASSIFIER_RESULT_DONT_CARE)) {
-		return_ae_path = ECM_AE_CLASSIFIER_RESULT_SFE;
-		flow_ae_path = ECM_AE_CLASSIFIER_RESULT_SFE;
+		if (wifi_radio_version >= ECM_CLASSIFIER_EMESH_SAWF_WIFI_VERSION_8) {
+			return_ae_path = ECM_AE_CLASSIFIER_RESULT_PPE;
+			flow_ae_path = ECM_AE_CLASSIFIER_RESULT_PPE;
+		} else {
+			return_ae_path = ECM_AE_CLASSIFIER_RESULT_SFE;
+			flow_ae_path = ECM_AE_CLASSIFIER_RESULT_SFE;
+		}
 		ae_type = flow_ae_path;
 		DEBUG_INFO("%px : using the default acceleration engine\n", cemi);
 	}
@@ -1845,6 +1836,7 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 	struct ecm_classifier_emesh_sawf_flow_info sawf_flow_info = {0};
 	bool is_mc_flow = false;
 	bool emesh_spm_priority_update = false;
+	uint8_t sawf_wifi_arch = ECM_CLASSIFIER_EMESH_SAWF_WIFI_VERSION_UNKNOWN;
 
 	cemi = (struct ecm_classifier_emesh_sawf_instance *)aci;
 	DEBUG_CHECK_MAGIC(cemi, ECM_CLASSIFIER_EMESH_INSTANCE_MAGIC, "%px: magic failed\n", cemi);
@@ -1914,6 +1906,23 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 		goto sawf_classifier_out;
 	}
 
+#ifdef ECM_MULTICAST_ENABLE
+	is_mc_flow = ecm_db_multicast_connection_to_interfaces_set_check(ci);
+
+	/*
+	 * Set the classifier relevance to NO and return for MCAST flows.
+	 */
+#ifdef ECM_MCAST_LINUX_SNOOPER_SUPPORT
+	if (is_mc_flow) {
+		DEBUG_TRACE("ci = %px %u: Emesh-Sawf classifier not supported for Mcast flows\n", ci, ci->serial);
+		ecm_db_connection_deref(ci);
+		spin_lock_bh(&ecm_classifier_emesh_sawf_lock);
+		cemi->process_response.relevance = ECM_CLASSIFIER_RELEVANCE_NO;
+		goto sawf_emesh_classifier_out;
+	}
+#endif
+#endif
+
 	if (sender == ECM_TRACKER_SENDER_TYPE_SRC) {
 		DEBUG_TRACE("ci=%px %u: sender is SRC skb=%px\n", ci, ci->serial, skb);
 		ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_FROM, smac);
@@ -1923,10 +1932,6 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 		ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_TO, smac);
 		ecm_db_connection_node_address_get(ci, ECM_DB_OBJ_DIR_FROM, dmac);
 	}
-
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
-        is_mc_flow = ecm_db_multicast_connection_to_interfaces_set_check(ci);
-#endif
 
 	/*
 	 * Fetch the src and dest net devices required to get the msduq for SAWF
@@ -2038,7 +2043,6 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 				DEBUG_TRACE("%px: skb->mark: %u", cemi, skb->mark);
 			}
 
-
 			if (src_dev && ecm_emesh.update_service_id_get_msduq) {
 				if (sender == ECM_TRACKER_SENDER_TYPE_SRC) {
 					ecm_classifier_emesh_sawf_query_msduq(aci, &return_input_params, src_dev, smac, 0);
@@ -2070,7 +2074,9 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 		 * Hence, we check if the flow is multicast for the given dest_dev is NULL.
 		 */
 		if (ecm_emesh.update_service_id_get_msduq) {
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+			uint8_t flow_wifi_arch = ECM_CLASSIFIER_EMESH_SAWF_WIFI_VERSION_UNKNOWN;
+			uint8_t return_wifi_arch = ECM_CLASSIFIER_EMESH_SAWF_WIFI_VERSION_UNKNOWN;
+#ifdef ECM_MULTICAST_ENABLE
 			/*
 			 * Before calling msduq query, check if multicast flow have valid interfaces.
 			 * if not then drop the connection.
@@ -2097,6 +2103,7 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 				sawf_flow_info.is_mc_flow = is_mc_flow;
 
 				msduq_forward = ecm_emesh.update_service_id_get_msduq(&sawf_flow_info);
+				flow_wifi_arch = sawf_flow_info.out_wifi_arch_info;
 
 				/*
 				 * Mark the skb with SAWF meta data for flow creation packet.
@@ -2114,7 +2121,17 @@ static void ecm_classifier_emesh_sawf_process(struct ecm_classifier_instance *ac
 				sawf_flow_info.is_mc_flow = is_mc_flow;
 
 				msduq_reverse = ecm_emesh.update_service_id_get_msduq(&sawf_flow_info);
+				return_wifi_arch = sawf_flow_info.out_wifi_arch_info;
 			}
+
+			/*
+			 * Resolve the wifi version to pass to process_ae_type:
+			 */
+			sawf_wifi_arch = (flow_wifi_arch) ? flow_wifi_arch : return_wifi_arch;
+
+			DEBUG_TRACE("%px: flow wifi arch mode: %d, return wifi arch mode: %d, wifi arch mode:%d\n",
+							cemi, flow_wifi_arch, return_wifi_arch, sawf_wifi_arch);
+
 		}
 
 		/*
@@ -2225,7 +2242,8 @@ sawf_classifier_out:
 	 */
 	if (is_sawf_relevant && (flow_output_params.ae_type != SP_RULE_AE_TYPE_NONE) && (return_output_params.ae_type != SP_RULE_AE_TYPE_NONE) &&
 			(cemi->flow_valid_flag & ECM_CLASSIFIER_EMESH_SAWF_SVID_VALID || cemi->return_valid_flag & ECM_CLASSIFIER_EMESH_SAWF_SVID_VALID)) {
-		ecm_classifier_emesh_sawf_process_ae_type(aci, feci, flow_output_params.ae_type, return_output_params.ae_type, ip_hdr, skb);
+ecm_classifier_emesh_sawf_process_ae_type(aci, feci, flow_output_params.ae_type, return_output_params.ae_type, ip_hdr, skb,
+		sawf_wifi_arch);
 	}
 
 	accel_mode = ecm_front_end_connection_accel_state_get(feci);
@@ -2423,7 +2441,7 @@ done:
 	 */
 	if (((sender == ECM_TRACKER_SENDER_TYPE_SRC) && (IP_CT_DIR_ORIGINAL == CTINFO2DIR(ctinfo))) ||
 			((sender == ECM_TRACKER_SENDER_TYPE_DEST) && (IP_CT_DIR_REPLY == CTINFO2DIR(ctinfo)))) {
-		if ((dest_dev->qdisc && dest_dev->qdisc->enqueue) || (src_dev->qdisc && src_dev->qdisc->enqueue)) {
+		if ((dest_dev && dest_dev->qdisc && dest_dev->qdisc->enqueue) || (src_dev && src_dev->qdisc && src_dev->qdisc->enqueue)) {
 			if (sender == ECM_TRACKER_SENDER_TYPE_SRC)
 				cemi->process_response.flow_qos_tag = cemi->pcp[ECM_CONN_DIR_FLOW];
 			else
@@ -2439,7 +2457,7 @@ done:
 		cemi->process_response.flow_int_pri = cemi->pcp[ECM_CONN_DIR_FLOW];
 		cemi->process_response.return_int_pri = cemi->pcp[ECM_CONN_DIR_RETURN];
 	} else {
-		if ((dest_dev->qdisc && dest_dev->qdisc->enqueue) || (src_dev->qdisc && src_dev->qdisc->enqueue)) {
+		if ((dest_dev && dest_dev->qdisc && dest_dev->qdisc->enqueue) || (src_dev && src_dev->qdisc && src_dev->qdisc->enqueue)) {
 			if (sender == ECM_TRACKER_SENDER_TYPE_SRC)
 				cemi->process_response.flow_qos_tag = cemi->pcp[ECM_CONN_DIR_RETURN];
 			else
@@ -2515,7 +2533,7 @@ void ecm_classifier_emesh_sawf_update_fse_flow(struct ecm_classifier_instance *a
 		return;
 	}
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 	/*
 	 * Return if the flow is multicast type.
 	 * We will have dest_dev as NULL for multicast, hence will
@@ -2604,7 +2622,7 @@ end:
 }
 #endif
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 /*
  * ecm_classifier_emesh_sawf_fill_multicast_sync_params()
  *      For multicast traffic, fetch the list of src and dest ifindex..
@@ -2742,7 +2760,7 @@ static void ecm_classifier_emesh_sawf_params_sync_common(struct ecm_classifier_i
 		}
 	}
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 	if (ecm_db_multicast_connection_to_interfaces_set_check(ci)) {
 
 		struct ecm_classifier_emesh_sawf_multicast_sync_params params = {0};
@@ -2888,7 +2906,7 @@ void ecm_classifier_emesh_sawf_update_latency_param_on_conn_decel(struct ecm_cla
 		return;
 	}
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 	/*
 	 * Return if the flow is multicast type.
 	 * We will have dest_dev as NULL for multicast, hence will
@@ -3002,7 +3020,7 @@ static void ecm_classifier_emesh_sawf_update_wlan_latency_params_on_conn_accel(s
 		return;
 	}
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 	/*
 	 * Return if the flow is multicast type.
 	 * We will have dest_dev as NULL for multicast, hence will
@@ -3536,11 +3554,6 @@ done:
 	if (update_rule) {
 		msg->flags |= sender == ECM_TRACKER_SENDER_TYPE_SRC ? ECM_FRONT_END_PRIO_UPDATE_FLOW : ECM_FRONT_END_PRIO_UPDATE_RETURN;
 		feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_BI_DI_SAWF_QOS, msg);
-
-		if (!msg->status) {
-			DEBUG_WARN("%px : failed to update mark flow_rule_classifier_type: %u return_rule_classifier_type : %u\n",
-				   cemi, flow_rule_classifier_type, return_rule_classifier_type);
-		}
 
 		if (!msg->status) {
 			DEBUG_WARN("%px : failed to update mark flow_rule_classifier_type: %u return_rule_classifier_type : %u\n",
