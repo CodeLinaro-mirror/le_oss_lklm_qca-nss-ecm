@@ -39,6 +39,7 @@
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_helper.h>
 #include <net/netfilter/nf_conntrack_l4proto.h>
+#include <linux/netfilter/nf_conntrack_tcp.h>
 #include <linux/netfilter/nf_conntrack_zones_common.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_timeout.h>
@@ -95,9 +96,10 @@ int ecm_ipa_ipv4_pending_decel_count = 0;			/* Total pending deceleration reques
 #define ECM_IPA_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(20000)
 #define ECM_IPA_IPV4_STATS_SYNC_UDELAY 4000     /* Delay for 4 ms */
 /*
- * Workqueue for the connection sync
+ * Workqueues for connection stats synchronization and close processing.
  */
 struct workqueue_struct *ecm_ipa_ipv4_workqueue;
+struct workqueue_struct *ecm_ipa_ipv4_close_workqueue;
 struct delayed_work ecm_ipa_ipv4_work;
 struct ipa_ipv4_msg *ecm_ipa_ipv4_sync_req_msg;
 static unsigned long int ecm_ipa_ipv4_next_req_time;
@@ -105,6 +107,7 @@ static unsigned long int ecm_ipa_ipv4_roll_check_jiffies;
 static unsigned long int ecm_ipa_ipv4_stats_request_success = 0;	/* Number of success stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_fail = 0;		/* Number of failed stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_nack = 0;		/* Number of NACK'd stats request */
+static bool ecm_ipa_ipv4_ct_notifier_registered;
 
 /*
  * Limiting the acceleration of connections.
@@ -127,6 +130,129 @@ DEFINE_SPINLOCK(ecm_ipa_ipv4_lock);			/* Protect against SMP access between netf
  * IPA driver linkage
  */
 struct ipa_ctx_instance *ecm_ipa_ipv4_mgr = NULL;
+
+struct ecm_ipa_ipv4_close_work {
+	struct work_struct work;
+	u32 serial;
+};
+
+static ecm_front_end_connection_decelerate_method_t ecm_ipa_ipv4_get_decelerate(
+		struct ecm_front_end_connection_instance *feci)
+{
+	ecm_front_end_connection_decelerate_method_t decelerate = NULL;
+
+	spin_lock_bh(&feci->lock);
+	if (feci->accel_engine == ECM_FRONT_END_ENGINE_IPA)
+		decelerate = feci->decelerate;
+	spin_unlock_bh(&feci->lock);
+
+	return decelerate;
+}
+
+static void ecm_ipa_ipv4_close_work(struct work_struct *work)
+{
+	struct ecm_ipa_ipv4_close_work *close_work =
+		container_of(work, struct ecm_ipa_ipv4_close_work, work);
+	struct ecm_db_connection_instance *ci;
+	struct ecm_front_end_connection_instance *feci;
+	ecm_front_end_connection_decelerate_method_t decelerate;
+
+	ci = ecm_db_connection_serial_find_and_ref(close_work->serial);
+	if (!ci)
+		goto done;
+
+	feci = ecm_db_connection_front_end_get_and_ref(ci);
+	if (feci) {
+		decelerate = ecm_ipa_ipv4_get_decelerate(feci);
+		if (decelerate)
+			decelerate(feci);
+		ecm_front_end_connection_deref(feci);
+	}
+	ecm_db_connection_deref(ci);
+
+done:
+	kfree(close_work);
+}
+
+static void ecm_ipa_ipv4_queue_close(struct nf_conn *ct)
+{
+	struct ecm_db_connection_instance *ci, *next_ci;
+	struct ecm_front_end_connection_instance *feci;
+	struct ecm_ipa_ipv4_close_work *close_work;
+
+	ci = ecm_db_connection_ipv4_from_ct_get_and_ref(ct);
+	if (!ci || !ecm_ipa_ipv4_close_workqueue) {
+		if (ci)
+			ecm_db_connection_deref(ci);
+		return;
+	}
+
+	do {
+		next_ci = ecm_db_connection_find_and_ref_hash_next(ci);
+		feci = ecm_db_connection_front_end_get_and_ref(ci);
+		if (feci && ecm_ipa_ipv4_get_decelerate(feci)) {
+			spin_lock_bh(&feci->lock);
+			if (feci->accel_mode == ECM_FRONT_END_ACCELERATION_MODE_ACCEL) {
+				close_work = kzalloc(sizeof(*close_work), GFP_ATOMIC);
+				if (close_work) {
+					close_work->serial = ecm_db_connection_serial_get(ci);
+					INIT_WORK(&close_work->work, ecm_ipa_ipv4_close_work);
+					if (!queue_work(ecm_ipa_ipv4_close_workqueue, &close_work->work))
+						kfree(close_work);
+				}
+			}
+			spin_unlock_bh(&feci->lock);
+		}
+		if (feci)
+			ecm_front_end_connection_deref(feci);
+		ecm_db_connection_deref(ci);
+		ci = next_ci;
+	} while (ci);
+}
+
+static bool ecm_ipa_ipv4_tcp_closing(struct nf_conn *ct)
+{
+	bool closing;
+	u8 state;
+
+	spin_lock_bh(&ct->lock);
+	state = ct->proto.tcp.state;
+	switch (state) {
+	case TCP_CONNTRACK_FIN_WAIT:
+	case TCP_CONNTRACK_CLOSE_WAIT:
+	case TCP_CONNTRACK_LAST_ACK:
+	case TCP_CONNTRACK_TIME_WAIT:
+	case TCP_CONNTRACK_CLOSE:
+		closing = true;
+		break;
+	default:
+		closing = false;
+		break;
+	}
+	spin_unlock_bh(&ct->lock);
+
+	return closing;
+}
+
+static int ecm_ipa_ipv4_conntrack_event(struct notifier_block *this,
+		unsigned long events, void *ptr)
+{
+	struct nf_ct_event *item = ptr;
+	struct nf_conn *ct = item ? item->ct : NULL;
+
+	if (!ct || !(events & (1 << IPCT_PROTOINFO)) ||
+	    nf_ct_l3num(ct) != AF_INET ||
+	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum != IPPROTO_TCP ||
+	    !ecm_ipa_ipv4_tcp_closing(ct))
+		return NOTIFY_DONE;
+
+	ecm_ipa_ipv4_queue_close(ct);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ecm_ipa_ipv4_conntrack_notifier = {
+	.notifier_call = ecm_ipa_ipv4_conntrack_event,
+};
 
 static unsigned long ecm_ipa_ipv4_accel_cmd_time_avg_samples = 0;	/* Sum of time taken for the set of accel command samples, used to compute average time for an accel command to complete */
 static unsigned long ecm_ipa_ipv4_accel_cmd_time_avg_set = 1;	/* How many samples in the set */
@@ -1007,6 +1133,15 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 	ecm_ipa_ipv4_workqueue = create_singlethread_workqueue("ecm_ipa_ipv4_workqueue");
 	if (!ecm_ipa_ipv4_workqueue) {
 		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
+		return false;
+	}
+	ecm_ipa_ipv4_close_workqueue = create_singlethread_workqueue("ecm_ipa_ipv4_close_workqueue");
+	if (!ecm_ipa_ipv4_close_workqueue) {
+		destroy_workqueue(ecm_ipa_ipv4_workqueue);
+		ecm_ipa_ipv4_workqueue = NULL;
+		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
 		return false;
 	}
 	INIT_DELAYED_WORK(&ecm_ipa_ipv4_work, ecm_ipa_ipv4_stats_sync_req_work);
@@ -1024,9 +1159,19 @@ static void ecm_ipa_ipv4_sync_queue_exit(void)
 	/*
 	 * Cancel the conn sync req work and destroy workqueue
 	 */
-	cancel_delayed_work_sync(&ecm_ipa_ipv4_work);
-	destroy_workqueue(ecm_ipa_ipv4_workqueue);
-	kfree(ecm_ipa_ipv4_sync_req_msg);
+	if (ecm_ipa_ipv4_workqueue) {
+		cancel_delayed_work_sync(&ecm_ipa_ipv4_work);
+		destroy_workqueue(ecm_ipa_ipv4_workqueue);
+		ecm_ipa_ipv4_workqueue = NULL;
+	}
+	if (ecm_ipa_ipv4_close_workqueue) {
+		destroy_workqueue(ecm_ipa_ipv4_close_workqueue);
+		ecm_ipa_ipv4_close_workqueue = NULL;
+	}
+	if (ecm_ipa_ipv4_sync_req_msg) {
+		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
+	}
 }
 
 /*
@@ -1197,6 +1342,8 @@ static struct ctl_table ecm_ipa_ipv4_ctl_table[] = {
 int ecm_ipa_ipv4_init(struct dentry *dentry)
 {
 	int result = -1;
+	bool sync_queue_ready = false;
+	bool ipa_registered = false;
 
 	struct dentry *ecm_stats_dentry = NULL;
 
@@ -1288,7 +1435,21 @@ int ecm_ipa_ipv4_init(struct dentry *dentry)
 		IPAFEERR("Failed to init queue\n");
 		goto task_cleanup;
 	}
+	sync_queue_ready = true;
 	ecm_ipa_ipv4_mgr = ipa_ipv4_notify_register(ecm_ipa_ipv4_stats_sync_callback, ecm_ipa_ipv4_connection_sync_many_callback, NULL);
+	if (!ecm_ipa_ipv4_mgr) {
+		IPAFEERR("Failed to register with IPA\n");
+		goto task_cleanup;
+	}
+	ipa_registered = true;
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (nf_conntrack_register_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier)) {
+		IPAFEWARN("Failed to register IPv4 TCP state notifier\n");
+	} else {
+		ecm_ipa_ipv4_ct_notifier_registered = true;
+	}
+#endif
 
 #ifdef ECM_MULTICAST_ENABLE
 #ifndef ECM_FRONT_END_NSS_ENABLE
@@ -1302,6 +1463,22 @@ int ecm_ipa_ipv4_init(struct dentry *dentry)
 
 task_cleanup:
 
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (ecm_ipa_ipv4_ct_notifier_registered) {
+		nf_conntrack_unregister_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier);
+		ecm_ipa_ipv4_ct_notifier_registered = false;
+	}
+#endif
+	if (ipa_registered) {
+		if (ecm_ipa_ipv4_close_workqueue)
+			flush_workqueue(ecm_ipa_ipv4_close_workqueue);
+		ipa_ipv4_notify_unregister();
+		ipa_registered = false;
+	}
+	if (sync_queue_ready) {
+		ecm_ipa_ipv4_sync_queue_exit();
+	}
 	if (ecm_ipa_ipv4_ctl_table_header) {
 		unregister_sysctl_table(ecm_ipa_ipv4_ctl_table_header);
 		ecm_ipa_ipv4_ctl_table_header = NULL;
@@ -1327,6 +1504,15 @@ void ecm_ipa_ipv4_exit(void)
 #endif
 #endif
 	IPAFEDBG("ECM IPA IPv4 Module exit\n");
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (ecm_ipa_ipv4_ct_notifier_registered) {
+		nf_conntrack_unregister_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier);
+		ecm_ipa_ipv4_ct_notifier_registered = false;
+	}
+#endif
+	if (ecm_ipa_ipv4_close_workqueue)
+		flush_workqueue(ecm_ipa_ipv4_close_workqueue);
 	ipa_ipv4_notify_unregister();
 	ecm_ipa_ipv4_sync_queue_exit();
 
