@@ -401,12 +401,20 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 	sfe_tx_status_t sfe_tx_status;
 	int32_t list_index;
 	int32_t interface_type_counts[ECM_DB_IFACE_TYPE_COUNT];
+#ifdef ECM_INTERFACE_IPSEC_ENABLE
+	enum ecm_xfrm_flow_type flow_type __maybe_unused;
+	bool inner_accel __maybe_unused = false;
+	bool outer_accel __maybe_unused = false;
+#endif /* ECM_INTERFACE_IPSEC_ENABLE */
 	bool rule_invalid;
 	uint8_t dest_mac_xlate[ETH_ALEN];
 	ecm_db_direction_t ecm_dir;
 	ecm_front_end_acceleration_mode_t result_mode;
 #ifdef ECM_INTERFACE_PPTP_ENABLE
 	struct ecm_db_interface_info_pptp pptp_info;
+#endif
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	int veip_iface_id;
 #endif
 	int proto = ecm_db_connection_protocol_get(feci->ci);
 
@@ -740,6 +748,15 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_DECAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_FLOW_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
+
 			DEBUG_TRACE("%px: PPPoE - session: %x, remote_mac: %pM\n", feci,
 					nircm->pppoe_rule.flow_pppoe_session_id,
 					nircm->pppoe_rule.flow_pppoe_remote_mac);
@@ -772,6 +789,20 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 				dev_put(vlan_in_dev);
 				vlan_in_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device in the return
+			 * direction, SFE needs the VEIP interface so its transmit path
+			 * can offload via the VEIP GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -834,21 +865,30 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 			break;
 		case ECM_DB_IFACE_TYPE_PPTP:
 #ifdef ECM_INTERFACE_PPTP_ENABLE
-			ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_FROM, saddr);
-			ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_TO, daddr);
-			if (!ecm_interface_tunnel_mtu_update(saddr, daddr, ECM_DB_IFACE_TYPE_PPTP, &(nircm->conn_rule.flow_mtu))) {
-				rule_invalid = true;
-				ecm_sfe_stats_v4_inc(feci, ECM_SFE_STATS_V4_EXCEPTION_NON_PORTED, ECM_SFE_STATS_V4_EXCEPTION_NON_PORTED_FROM_IFACE_PPTP_IFACE_MTU_UNKNOWN);
-				DEBUG_WARN("%px: Unable to get mtu value for the PPTP interface\n", feci);
-				break;
+			/*
+			 * Check if the packet protocol type is GRE to confirm its a pptp outer rule.
+			 * This avoids setting mtu to non ported passthrough inner rule which would fail
+			 * as source and destination IP addresses would not be local.
+			 *
+			 * TODO: This check will not work if inner rule is also PPTP pass through. Need to check
+			 * how we can solve this if such scenario comes.
+			 */
+			if (proto == IPPROTO_GRE) {
+				ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_FROM, saddr);
+				ecm_db_connection_address_get(feci->ci, ECM_DB_OBJ_DIR_TO, daddr);
+				if (!ecm_interface_tunnel_mtu_update(saddr, daddr, ECM_DB_IFACE_TYPE_PPTP, &(nircm->conn_rule.flow_mtu))) {
+					rule_invalid = true;
+					ecm_sfe_stats_v4_inc(feci, ECM_SFE_STATS_V4_EXCEPTION_NON_PORTED, ECM_SFE_STATS_V4_EXCEPTION_NON_PORTED_FROM_IFACE_PPTP_IFACE_MTU_UNKNOWN);
+					DEBUG_WARN("%px: Unable to get mtu value for the PPTP interface\n", feci);
+				}
+
+				ecm_db_iface_pptp_session_info_get(ii, &pptp_info);
+
+				nircm->tuple.flow_ident = htons(pptp_info.src_call_id);
+				nircm->tuple.return_ident = htons(pptp_info.dst_call_id);
+				nircm->conn_rule.flow_ident_xlate = htons(pptp_info.src_call_id);
+				nircm->conn_rule.return_ident_xlate = htons(pptp_info.dst_call_id);
 			}
-
-			ecm_db_iface_pptp_session_info_get(ii, &pptp_info);
-
-			nircm->tuple.flow_ident = htons(pptp_info.src_call_id);
-			nircm->tuple.return_ident = htons(pptp_info.dst_call_id);
-			nircm->conn_rule.flow_ident_xlate = htons(pptp_info.src_call_id);
-			nircm->conn_rule.return_ident_xlate = htons(pptp_info.dst_call_id);
 
 			/*
 			 * TODO: NO SRC IDENT DEFINED.
@@ -1036,6 +1076,15 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_ENCAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_RETURN_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
+
 			DEBUG_TRACE("%px: PPPoE - session: %x, remote_mac: %pM\n", feci,
 					nircm->pppoe_rule.return_pppoe_session_id,
 					nircm->pppoe_rule.return_pppoe_remote_mac);
@@ -1068,6 +1117,20 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 				dev_put(vlan_out_dev);
 				vlan_out_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device, SFE needs the
+			 * VEIP interface so its transmit path can offload via the VEIP
+			 * GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -1115,6 +1178,15 @@ static void ecm_sfe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 				 * Set the SFE valid flag for frag offload if inline fragmentation has to be skipped
 				 */
 				nircm->valid_flags |= SFE_RULE_CREATE_SKIP_FRAG_OFFLOAD_VALID;
+			}
+
+			/*
+			 * Check for IPsec inner / outer acceleration
+			 */
+			flow_type = ecm_front_end_xfrm_flow_accel_check(skb, &inner_accel, &outer_accel);
+			if ((flow_type == ECM_XFRM_FLOW_INNER) && inner_accel) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_TUN_VP;
+				DEBUG_TRACE("%px: IPsec inner flow - setting FLOW_DEST_TUN_VP\n", feci);
 			}
 
 			if (interface_type_counts[ii_type] != 0) {

@@ -613,7 +613,7 @@ static void ecm_ppe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 			/*
 			 * If the IPsec flow is a decapsulation (outer) flow, set rule_flags to IPSEC_DECAP.
 			 */
-			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
+			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW)) {
 				pd4rc->rule_flags |= PPE_DRV_V4_RULE_FLAG_IPSEC_DECAP_FLOW;
 			}
 #else
@@ -989,6 +989,24 @@ static void ecm_ppe_non_ported_ipv4_connection_accelerate(struct ecm_front_end_c
 			pd4rc->wifi_rule.return_ds_node_mdata = pr->return_wifi_ds_node_id;
 			pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_RETURN_WIFI_DS;
 		}
+
+		pd4rc->wifi_rule.flow_ast_info = pr->flow_ast_info;
+		pd4rc->wifi_rule.flow_stream_id = pr->flow_stream_id;
+		pd4rc->wifi_rule.flow_peer_id = pr->flow_peer_id;
+		pd4rc->wifi_rule.return_ast_info = pr->return_ast_info;
+		pd4rc->wifi_rule.return_stream_id = pr->return_stream_id;
+		pd4rc->wifi_rule.return_peer_id = pr->return_peer_id;
+	}
+#endif
+
+#if defined(ECM_FRONT_END_ESP_SPI_PASSTHROUGH)
+	/*
+	 * Set the SPI rule for ESP passthrough connection.
+	 */
+	if (feci->ci->flags & ECM_DB_CONNECTION_FLAGS_ESP_SPI_PASSTH) {
+		pd4rc->spi_rule.l_spi = ecm_db_connection_spi_get(feci->ci, ECM_DB_OBJ_DIR_FROM);
+		pd4rc->spi_rule.r_spi = ecm_db_connection_spi_get(feci->ci, ECM_DB_OBJ_DIR_TO);
+		pd4rc->rule_flags |= PPE_DRV_V4_RULE_FLAG_ESP_PASS_THROUGH_SPI;
 	}
 #endif
 

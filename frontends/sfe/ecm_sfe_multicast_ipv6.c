@@ -67,7 +67,7 @@
  * 4 = 3 + TRACE
  */
 #define DEBUG_LEVEL ECM_SFE_MULTICAST_IPV6_DEBUG_LEVEL
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 #include <mc_ecm.h>
 #endif
 #include "ecm_types.h"
@@ -2474,9 +2474,9 @@ static void ecm_sfe_multicast_ipv6_bridge_update_connections(ip_addr_t dest_ip, 
 		 * 	if_num == 0  All slaves have left the group. Deacel the flow.
 		 * 	if_num > 0   An interface leave/Join the group. Process the leave/join interface request.
 		 */
-#if defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 		rcu_read_lock();
-		if_num = ecm_ipv6_ath_mc_bridge_get_if(brdev, origin6, group6, ECM_DB_MULTICAST_IF_MAX, mc_dst_dev);
+		if_num = ecm_interface_linux_mcs_bridge_get_if(brdev, src_ip, dest_ip, ECM_DB_MULTICAST_IF_MAX, mc_dst_dev, false);
 		rcu_read_unlock();
 #else
 		if_num = mc_bridge_ipv6_get_if (brdev, &origin6, &group6,
@@ -2599,6 +2599,18 @@ process_ipmr_entry:
 				goto find_next_tuple;
 			}
 
+			/*
+			 * If list of multicast destination ifindexes contain any ovmgr bridge port,
+			 * Decelerate that connection.
+			 */
+#if defined (ECM_INTERFACE_OVS_BRIDGE_ENABLE) && defined(ECM_MCAST_LINUX_SNOOPER_SUPPORT)
+			if (ecm_interface_multicast_check_for_ovs_br_dev(dst_dev, (uint8_t)dst_if_cnt)) {
+				DEBUG_WARN("iface list has ovs ports; Deccelerate Mcast rules\n");
+				feci->decelerate(feci);
+				ecm_front_end_connection_deref(feci);
+				goto find_next_tuple;
+			}
+#endif
 			/*
 			 * Update should be allowed for the connection only if 'brdev' is part of ipmr destination interface list.
 			 */
@@ -2851,7 +2863,7 @@ struct ecm_front_end_connection_instance *ecm_sfe_multicast_ipv6_connection_inst
 	return feci;
 }
 
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 /*
  * ecm_sfe_multicast_ipv6_br_update_event_callback()
  *	Callback received from bridge multicast snooper module in the
@@ -2936,6 +2948,16 @@ static void ecm_sfe_multicast_ipv6_mfc_update_event_callback(struct in6_addr *gr
 		return;
 	}
 
+	/*
+	 * If list of multicast destination ifindexes contain any ovmgr bridge port,
+	 * Trigger an MFC_EVENT_DELETE op.
+	 */
+#if defined (ECM_INTERFACE_OVS_BRIDGE_ENABLE) && defined(ECM_MCAST_LINUX_SNOOPER_SUPPORT)
+	if (ecm_interface_multicast_check_for_ovs_br_dev(to_dev_idx, (uint8_t)max_to_dev)) {
+		DEBUG_WARN("MFC_EVENT: iface list has ovs ports; Deccelerate Mcast rules\n");
+		op = IP6MR_MFC_EVENT_DELETE;
+	}
+#endif
 	switch (op) {
 	case IP6MR_MFC_EVENT_UPDATE:
 	{
@@ -3263,7 +3285,7 @@ int ecm_sfe_multicast_ipv6_init(struct dentry *dentry)
 
 	ecm_debugfs_create_u32("multicast_accelerated_count", S_IRUGO, dentry, &ecm_sfe_multicast_ipv6_accelerated_count);
 
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 	/*
 	 * Register multicast update callback to MCS snooper
 	 */
@@ -3279,7 +3301,7 @@ int ecm_sfe_multicast_ipv6_init(struct dentry *dentry)
 	if (!ip6mr_register_mfc_event_offload_callback(ecm_sfe_multicast_ipv6_mfc_update_event_callback)) {
 		DEBUG_ERROR("Failed to register MFC callback\n");
 		unregister_sysctl_table(ecm_sfe_multicast_ipv6_ctl_table_header);
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 		mc_bridge_ipv6_update_callback_deregister();
 #endif
 		return -1;
@@ -3299,7 +3321,7 @@ void ecm_sfe_multicast_ipv6_exit(void)
 	 * MFC and MCS snooper
 	 */
 	ip6mr_unregister_mfc_event_offload_callback();
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 	mc_bridge_ipv6_update_callback_deregister();
 #endif
 	/*

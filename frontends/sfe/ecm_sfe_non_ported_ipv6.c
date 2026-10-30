@@ -332,12 +332,20 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 	sfe_tx_status_t sfe_tx_status;
 	int32_t list_index;
 	int32_t interface_type_counts[ECM_DB_IFACE_TYPE_COUNT];
+#ifdef ECM_INTERFACE_IPSEC_ENABLE
+	enum ecm_xfrm_flow_type flow_type __maybe_unused;
+	bool inner_accel __maybe_unused = false;
+	bool outer_accel __maybe_unused = false;
+#endif /* ECM_INTERFACE_IPSEC_ENABLE */
 	bool rule_invalid;
 	ip_addr_t src_ip;
 	ip_addr_t dest_ip;
 	ecm_front_end_acceleration_mode_t result_mode;
 #if defined(ECM_INTERFACE_GRE_TAP_ENABLE) || defined(ECM_INTERFACE_GRE_TUN_ENABLE) || defined(ECM_INTERFACE_L2TPV3_ENABLE)
 	struct net_device *dev;
+#endif
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+	int veip_iface_id;
 #endif
 	int proto = ecm_db_connection_protocol_get(feci->ci);
 
@@ -648,6 +656,14 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_DECAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_FLOW_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			DEBUG_TRACE("%px: PPPoE - session: %x, remote_mac: %pM\n", feci,
 					nircm->pppoe_rule.flow_pppoe_session_id,
@@ -681,6 +697,20 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 				dev_put(vlan_in_dev);
 				vlan_in_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device in the return
+			 * direction, SFE needs the VEIP interface so its transmit path
+			 * can offload via the VEIP GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_RETURN_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -913,6 +943,15 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 			nircm->valid_flags |= SFE_RULE_CREATE_PPPOE_ENCAP_VALID;
 			nircm->rule_flags |= SFE_RULE_CREATE_FLAG_USE_RETURN_BOTTOM_INTERFACE;
 
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
+
 			DEBUG_TRACE("%px: PPPoE - session: %x, remote_mac: %pM\n", feci,
 					nircm->pppoe_rule.return_pppoe_session_id,
 					nircm->pppoe_rule.return_pppoe_remote_mac);
@@ -945,6 +984,20 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 				dev_put(vlan_out_dev);
 				vlan_out_dev = NULL;
 			}
+
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+			/*
+			 * For flows egressing a VLAN-as-VEIP device, SFE needs the
+			 * VEIP interface so its transmit path can offload via the VEIP
+			 * GW VP instead of the VLAN device.
+			 */
+			veip_iface_id = ecm_sfe_common_get_veip_iface_id(ii->interface_identifier);
+
+			if (veip_iface_id >= 0) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_VEIP_PON_VP;
+				nircm->conn_rule.veip_xmit_interface_num = veip_iface_id;
+			}
+#endif
 
 			/*
 			 * Primary or secondary (QinQ) VLAN?
@@ -985,6 +1038,17 @@ static void ecm_sfe_non_ported_ipv6_connection_accelerate(struct ecm_front_end_c
 		case ECM_DB_IFACE_TYPE_IPSEC_TUNNEL:
 #ifdef ECM_INTERFACE_IPSEC_ENABLE
 			DEBUG_TRACE("%px: IPSEC\n", feci);
+
+
+			/*
+			 * Check for IPsec inner / outer acceleration
+			 */
+			flow_type = ecm_front_end_xfrm_flow_accel_check(skb, &inner_accel, &outer_accel);
+			if ((flow_type == ECM_XFRM_FLOW_INNER) && inner_accel) {
+				nircm->rule_flags |= SFE_RULE_CREATE_FLAG_FLOW_DEST_TUN_VP;
+				DEBUG_TRACE("%px: IPsec inner flow - setting FLOW_DEST_TUN_VP\n", feci);
+			}
+
 			if (interface_type_counts[ii_type] != 0) {
 				/*
 				 * Can only support one ipsec
