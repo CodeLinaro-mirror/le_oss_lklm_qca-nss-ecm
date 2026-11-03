@@ -8439,7 +8439,8 @@ void ecm_interface_defunct_connections_by_netdev(struct net_device *dev)
 				ecm_db_connection_make_defunct(ci);
 				DEBUG_TRACE("%px: Defunct for ci=%px COMPLETE, dir=%s, name=%s, iface_identifier=%d\n",
 					    ii, ci, ecm_db_obj_dir_strings[ECM_DB_OBJ_DIR_FROM], name, iface_identifier);
-				break;
+				ecm_db_connection_interfaces_deref(ifaces, ifaces_first);
+				goto next_ci;
 			}
 		}
 		ecm_db_connection_interfaces_deref(ifaces, ifaces_first);
@@ -8458,6 +8459,7 @@ void ecm_interface_defunct_connections_by_netdev(struct net_device *dev)
 		}
 		ecm_db_connection_interfaces_deref(ifaces, ifaces_first);
 
+next_ci:
 		cin = ecm_db_connection_get_and_ref_next(ci);
 		ecm_db_connection_deref(ci);
 		ci = cin;
@@ -9035,12 +9037,12 @@ int ecm_interface_linux_mcs_bridge_get_if(struct net_device *brdev, ip_addr_t or
 			port = rport;
 		}
 
+		if (if_cnt >= max_dst)
+			return -1;
+
 		dev = port->dev;
 		dst_dev[if_cnt] = dev->ifindex;
 		if_cnt++;
-
-		if (if_cnt > max_dst)
-			return -1;
 
 skip_port:
 		if ((unsigned long)lport >= (unsigned long)port)
