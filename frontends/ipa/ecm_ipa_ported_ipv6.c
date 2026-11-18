@@ -181,6 +181,7 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 		 */
 		if (feci->is_defunct) {
 			result_mode = ECM_FRONT_END_ACCELERATION_MODE_FAIL_DEFUNCT;
+			is_defunct = true;
 		}
 
 		spin_lock_bh(&ecm_ipa_ipv6_lock);
@@ -194,6 +195,15 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 				feci->stats.ae_nack, feci->stats.ae_nack_limit,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
+
+		/*
+		 * A defunct attempt made while the accel was pending could not release
+		 * the connection. Re-try it now that the mode is FAIL_DEFUNCT, so the
+		 * final reference is dropped and the connection is removed from the database.
+		 */
+		if (is_defunct) {
+			ecm_db_connection_make_defunct(ci);
+		}
 
 		/*
 		 * Release the connection.
@@ -224,11 +234,11 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 
 		/*
 		 * If there was a defunct attempt while handling the flush event, set the accel mode
-		 * to defunct fail. Then either conntrack timeout or ECM database connection timeout
-		 * will handle the destroy later.
+		 * to defunct fail and re-try the defunct below to destroy the connection.
 		 */
 		if (feci->is_defunct) {
 			feci->accel_mode = ECM_FRONT_END_ACCELERATION_MODE_FAIL_DEFUNCT;
+			is_defunct = true;
 		}
 
 		spin_unlock_bh(&feci->lock);
@@ -237,6 +247,15 @@ static void ecm_ipa_ported_ipv6_connection_callback(void *app_data, struct ipa_i
 				feci, feci->ci, nircm->tuple.flow_rule_id, feci->accel_mode,
 				ECM_IP_ADDR_TO_OCTAL(flow_ip), ntohs(nircm->tuple.flow_ident),
 				ECM_IP_ADDR_TO_OCTAL(return_ip), ntohs(nircm->tuple.return_ident));
+
+		/*
+		 * A defunct attempt made while the accel was pending could not release
+		 * the connection. Re-try it now that the mode is FAIL_DEFUNCT, so the
+		 * final reference is dropped and the connection is removed from the database.
+		 */
+		if (is_defunct) {
+			ecm_db_connection_make_defunct(ci);
+		}
 
 		/*
 		 * Release the connection.
