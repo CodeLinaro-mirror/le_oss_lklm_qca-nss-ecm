@@ -132,13 +132,13 @@ static unsigned long int ecm_ipa_ipv4_stats_ts_request_success = 0;	/* Number of
 /*
  * Limiting the acceleration of connections.
  *
- * By default there is no acceleration limiting.
- * This means that when ECM has more connections (that can be accelerated) than the acceleration
- * engine will allow the ECM will continue to try to accelerate.
- * In this scenario the acceleration engine will begin removal of existing rules to make way for new ones.
- * When the accel_limit_mode is set to FIXED ECM will not permit more rules to be issued than the engine will allow.
+ * Default is FIXED: ECM will not issue more ACCEL creates than the IPA engine
+ * allows. Extra connections fall through to the next AE (SFE) via the
+ * precedence walk instead of being sent to IPA BE and NACKed.
+ * Set to UNLIMITED via /proc/sys/net/ecm/ecm_ipa_ipv4/accel_limit_mode to
+ * revert to the previous unbounded behaviour.
  */
-uint32_t ecm_ipa_ipv4_accel_limit_mode = ECM_FRONT_END_ACCEL_LIMIT_MODE_UNLIMITED;
+uint32_t ecm_ipa_ipv4_accel_limit_mode = ECM_FRONT_END_ACCEL_LIMIT_MODE_FIXED;
 
 /*
  * Locking of the classifier - concurrency control for file global parameters.
