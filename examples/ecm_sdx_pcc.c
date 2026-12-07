@@ -207,7 +207,7 @@ static bool __ecm_sdx_pcc_check_mac_addr(uint8_t *mac_addr,
 {
 	if (!ether_addr_equal(mac_addr, rule->mac_addr) || is_zero_ether_addr(mac_addr) ||
 				is_zero_ether_addr(rule->mac_addr)) {
-		pr_warn("mac_addr and rule->mac_addr does NOT match or empty mac_addr/rule->mac_addr: mac_addr=%pM, rule->mac_addr=%pM\n", mac_addr, rule->mac_addr);
+		pr_debug("mac_addr and rule->mac_addr does NOT match or empty mac_addr/rule->mac_addr: mac_addr=%pM, rule->mac_addr=%pM\n", mac_addr, rule->mac_addr);
 		return false;
 	}
 
@@ -223,7 +223,7 @@ static bool __ecm_sdx_pcc_check_iface(struct net_device *dev,
 				struct ecm_sdx_pcc_rule *rule)
 {
 	if (!dev) {
-		pr_warn("dev is null\n");
+		pr_warn_ratelimited("dev is null\n");
 		return false;
 	}
 
@@ -232,7 +232,7 @@ static bool __ecm_sdx_pcc_check_iface(struct net_device *dev,
 		return true;
 	}
 
-	pr_warn("Device name does NOT match! dev->name=%s, iface=%s\n", dev->name, rule->iface);
+	pr_debug("Device name does NOT match! dev->name=%s, iface=%s\n", dev->name, rule->iface);
 	return false;
 }
 
@@ -248,7 +248,7 @@ static bool __ecm_sdx_pcc_check_ip_addr(struct in6_addr *ip_addr,
 		return true;
 	}
 
-	pr_warn("Not in ip range: start=%pI6, ip_addr=%pI6, end=%pI6\n", &rule->ip_addr_start, ip_addr, &rule->ip_addr_end);
+	pr_debug("Not in ip range: start=%pI6, ip_addr=%pI6, end=%pI6\n", &rule->ip_addr_start, ip_addr, &rule->ip_addr_end);
 	return false;
 }
 
@@ -369,7 +369,7 @@ static bool __ecm_sdx_pcc_rule_find_ip_addr(struct in6_addr *src_addr,
 	 * Check if start or end address is unspecified (zero)
 	 */
 	if (ipv6_addr_any(&rule->ip_addr_start) || ipv6_addr_any(&rule->ip_addr_end)) {
-		pr_warn("Skipping rule: IP range is not set (start=%pI6, end=%pI6)\n", &rule->ip_addr_start, &rule->ip_addr_end);
+		pr_debug("Skipping rule: IP range is not set (start=%pI6, end=%pI6)\n", &rule->ip_addr_start, &rule->ip_addr_end);
 		return false;
 	}
 
@@ -454,7 +454,7 @@ ecm_sdx_pcc_get_accel_info_v4(struct ecm_classifier_pcc_registrant *r,
 	dest_addr.s6_addr32[0] = dest_ip;
 
 	if (!cinfo) {
-		pr_warn("Invalid input parameter\n");
+		pr_warn_ratelimited("Invalid input parameter\n");
 		return ECM_CLASSIFIER_PCC_RESULT_NOT_YET;
 	}
 
@@ -463,7 +463,7 @@ ecm_sdx_pcc_get_accel_info_v4(struct ecm_classifier_pcc_registrant *r,
 				cinfo, ipv);
 	if (!rule) {
 		spin_unlock_bh(&ecm_sdx_pcc_rules_lock);
-		pr_warn("Rule not found\n");
+		pr_debug("Rule not found\n");
 		return ECM_CLASSIFIER_PCC_RESULT_PERMITTED;
 	}
 	accel = rule->accel;
@@ -489,7 +489,7 @@ ecm_sdx_pcc_get_accel_info_v6(struct ecm_classifier_pcc_registrant *r,
 	ecm_sdx_pcc_ip_ver_t ipv = ECM_SDX_PCC_IPV6;
 
 	if (!cinfo) {
-		pr_warn("Invalid input parameter\n");
+		pr_warn_ratelimited("Invalid input parameter\n");
 		return ECM_CLASSIFIER_PCC_RESULT_NOT_YET;
 	}
 
@@ -498,7 +498,7 @@ ecm_sdx_pcc_get_accel_info_v6(struct ecm_classifier_pcc_registrant *r,
 				cinfo, ipv);
 	if (!rule) {
 		spin_unlock_bh(&ecm_sdx_pcc_rules_lock);
-		pr_warn("Rule not found\n");
+		pr_debug("Rule not found\n");
 		return ECM_CLASSIFIER_PCC_RESULT_PERMITTED;
 	}
 	accel = rule->accel;

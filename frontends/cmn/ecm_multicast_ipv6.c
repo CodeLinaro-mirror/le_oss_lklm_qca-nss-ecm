@@ -61,7 +61,7 @@
  */
 #define DEBUG_LEVEL ECM_CMN_MULTICAST_IPV6_DEBUG_LEVEL
 
-#if defined(ECM_MULTICAST_ENABLE)
+#ifndef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 #include <mc_ecm.h>
 #endif
 
@@ -518,7 +518,7 @@ unsigned int ecm_multicast_ipv6_connection_process(struct net_device *out_dev,
 	ip_addr_t match_addr;
 	struct ecm_classifier_instance *assignments[ECM_CLASSIFIER_TYPES];
 	int aci_index;
-	int32_t mc_if_cnt;
+	int mc_if_cnt;
 	int assignment_count;
 	ecm_db_timer_group_t ci_orig_timer_group;
 	struct ecm_classifier_process_response prevalent_pr;
@@ -617,6 +617,16 @@ unsigned int ecm_multicast_ipv6_connection_process(struct net_device *out_dev,
 			DEBUG_WARN("Not found a valid vif count %d\n", mc_if_cnt);
 			return NF_ACCEPT;
 		}
+
+#if defined (ECM_INTERFACE_OVS_BRIDGE_ENABLE) && defined(ECM_MCAST_LINUX_SNOOPER_SUPPORT)
+		/*
+		 * if MFC table has ovs ports in its list, ECM cannot offload.
+		 */
+		if (ecm_interface_multicast_check_for_ovs_br_dev(mc_dest_if, (uint8_t)mc_if_cnt)) {
+			DEBUG_WARN("MFC routing table containing ovs bridge ports cannot be offloaded\n");
+			return NF_ACCEPT;
+		}
+#endif
 	}
 
 	/*
@@ -650,9 +660,9 @@ unsigned int ecm_multicast_ipv6_connection_process(struct net_device *out_dev,
 			l3_br_dev = in_dev;
 			memset(dst_dev_bridge, 0, sizeof(dst_dev_bridge));
 
-#if defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 			rcu_read_lock();
-			mc_if_cnt_bridge = ecm_ipv6_ath_mc_bridge_get_if(in_dev, origin6, group6, ECM_DB_MULTICAST_IF_MAX, dst_dev_bridge);
+			mc_if_cnt_bridge = ecm_interface_linux_mcs_bridge_get_if(in_dev, ip_src_addr, ip_dest_addr, ECM_DB_MULTICAST_IF_MAX, dst_dev_bridge, false);
 			rcu_read_unlock();
 #else
 			mc_if_cnt_bridge = mc_bridge_ipv6_get_if(in_dev, &origin6, &group6,
@@ -688,9 +698,9 @@ unsigned int ecm_multicast_ipv6_connection_process(struct net_device *out_dev,
 	out_dev_master =  ecm_interface_get_and_hold_dev_master(out_dev);
 	DEBUG_ASSERT(out_dev_master, "Expected a master\n");
 
-#if defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MCAST_LINUX_SNOOPER_SUPPORT
 	rcu_read_lock();
-	mc_if_cnt = ecm_ipv6_ath_mc_bridge_get_if(out_dev_master, origin6, group6, ECM_DB_MULTICAST_IF_MAX, mc_dest_if);
+	mc_if_cnt = ecm_interface_linux_mcs_bridge_get_if(out_dev_master, ip_src_addr, ip_dest_addr, ECM_DB_MULTICAST_IF_MAX, mc_dest_if, false);
 	rcu_read_unlock();
 #else
 	mc_if_cnt = mc_bridge_ipv6_get_if(out_dev_master, &origin6, &group6,
@@ -1469,10 +1479,8 @@ process_packet:
 					ci, aci, aci->type_get(aci), aci_pr.flow_qos_tag, aci_pr.return_qos_tag, aci_pr.flow_int_pri, aci_pr.return_int_pri);
 			prevalent_pr.flow_qos_tag = aci_pr.flow_qos_tag;
 			prevalent_pr.return_qos_tag = aci_pr.return_qos_tag;
-			if (prevalent_pr.flow_int_pri == 0)
-				prevalent_pr.flow_int_pri = aci_pr.flow_int_pri;
-			if (prevalent_pr.return_int_pri == 0)
-				prevalent_pr.return_int_pri = aci_pr.return_int_pri;
+			prevalent_pr.flow_int_pri = aci_pr.flow_int_pri;
+			prevalent_pr.return_int_pri = aci_pr.return_int_pri;
 			prevalent_pr.process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
 		}
 

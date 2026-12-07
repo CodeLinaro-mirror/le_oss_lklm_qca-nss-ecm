@@ -48,8 +48,11 @@ struct ecm_db_listener_instance *ecm_sdx_li;
  */
 static void ecm_sdx_iface_removed(void *arg, struct ecm_db_iface_instance *ii)
 {
-	DEBUG_INFO("iface_name=%s if_type=%d\n",ii->name, ii->type);
-	if(ii->type == ECM_DB_IFACE_TYPE_RAWIP) {
+	ecm_db_iface_type_t iface_type= ECM_DB_IFACE_TYPE_COUNT;
+
+	iface_type = ecm_sdx_stats_get_interface_type();
+	DEBUG_INFO("iface_name=%s if_type=%d bh_type=%d \n",ii->name, ii->type, iface_type);
+	if(iface_type != ECM_DB_IFACE_TYPE_COUNT && ii->type == iface_type) {
 		ecm_sdx_stats_update_all_host_stats();
 	}
 }
@@ -60,11 +63,15 @@ static void ecm_sdx_iface_removed(void *arg, struct ecm_db_iface_instance *ii)
  */
 static void ecm_sdx_host_removed(void *arg, struct ecm_db_host_instance *hi)
 {
-	if (hi->rx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP] != 0 ||
-		hi->tx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP] != 0) {
+	ecm_db_iface_type_t iface_type = ECM_DB_IFACE_TYPE_COUNT;
+
+	iface_type = ecm_sdx_stats_get_interface_type();
+	if (iface_type != ECM_DB_IFACE_TYPE_COUNT &&
+		(hi->rx_routed_bytes[iface_type] != 0 ||
+		hi->tx_routed_bytes[iface_type] != 0)) {
 		ecm_sdx_stats_update_host_stats(hi->address,
-				hi->rx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP],
-				hi->tx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP],
+				hi->rx_routed_bytes[iface_type],
+				hi->tx_routed_bytes[iface_type],
 				true);
 	}
 }

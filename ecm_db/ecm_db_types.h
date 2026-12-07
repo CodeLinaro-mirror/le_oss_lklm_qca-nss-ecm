@@ -182,7 +182,7 @@ typedef void (*ecm_db_timer_group_entry_callback_t)(void *arg);	/* Timer entry h
  */
 struct ecm_db_connection_defunct_info;
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 
 struct ecm_db_multicast_tuple_instance;
 
@@ -473,7 +473,7 @@ struct ecm_db_interface_info_ovpn {			/* type == ECM_DB_IFACE_TYPE_OVPN */
  */
 #define ECM_DB_IFACE_HEIRARCHY_MAX 9 /* This is the number of interfaces allowed in a heirarchy */
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 /*
  * Buffer size for multicast destination interface list
  */
@@ -487,7 +487,7 @@ static inline struct ecm_db_iface_instance *ecm_db_multicast_if_heirarchy_get(st
 {
 	unsigned long *heirarchy_instance = (unsigned long *)heirarchy_base;
 	DEBUG_ASSERT(heirarchy_instance, "Bad memory, multicast interfaces list has been already freed\n");
-	DEBUG_ASSERT((index <= ECM_DB_MULTICAST_IF_MAX), "Bad index %u\n", index);
+	DEBUG_ASSERT((index < ECM_DB_MULTICAST_IF_MAX), "Bad index %u\n", index);
 	return (struct ecm_db_iface_instance *)(heirarchy_instance + (index * ECM_DB_IFACE_HEIRARCHY_MAX));
 }
 
@@ -499,7 +499,7 @@ static inline struct ecm_db_iface_instance *ecm_db_multicast_if_instance_get_at_
 {
 	unsigned long *iface_instance = (unsigned long *)heirarchy_start;
 	DEBUG_ASSERT(iface_instance, "Bad memory, multicast interfaces list has been already freed\n");
-	DEBUG_ASSERT((index <= ECM_DB_IFACE_HEIRARCHY_MAX), "Bad first %u\n", index);
+	DEBUG_ASSERT((index < ECM_DB_IFACE_HEIRARCHY_MAX), "Bad first %u\n", index);
 	return (struct ecm_db_iface_instance *)(iface_instance + index);
 }
 
@@ -510,7 +510,7 @@ static inline struct ecm_db_iface_instance *ecm_db_multicast_if_instance_get_at_
 static inline int32_t *ecm_db_multicast_if_first_get_at_index(int32_t *if_first, uint32_t index)
 {
 	DEBUG_ASSERT(if_first, "Bad memory, multicast interfaces first has been already freed\n");
-	DEBUG_ASSERT((index <= ECM_DB_MULTICAST_IF_MAX), "Bad first %u\n", index);
+	DEBUG_ASSERT((index < ECM_DB_MULTICAST_IF_MAX), "Bad first %u\n", index);
 	return (if_first + index);
 }
 

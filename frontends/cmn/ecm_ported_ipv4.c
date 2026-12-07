@@ -95,6 +95,10 @@
 #include "ecm_ppe_ported_ipv4.h"
 #include "ecm_ppe_common.h"
 #endif
+#if defined(CONFIG_IPQ_PON)
+#include <ppe_drv.h>
+#include "nss_pon_plugin_public.h"
+#endif
 #ifdef ECM_FRONT_END_NSS_ENABLE
 #include "ecm_nss_ported_ipv4.h"
 #include "ecm_nss_ipv4.h"
@@ -833,6 +837,11 @@ feci_alloc_done:
 			}
 
 			/*
+			 * Identify IPsec inner flow or outer flow.
+			 */
+			ecm_front_end_chk_n_set_ipsec_flow_flags(skb, nci);
+
+			/*
 			 * Add the new connection we created into the database
 			 * NOTE: assign to a short timer group for now - it is the assigned classifiers responsibility to do this
 			 */
@@ -848,12 +857,20 @@ feci_alloc_done:
 
 			/*
 			 * If its UDP flow, then we can accerate this connection in a single direction
-			 * unidirection acceleration is enabled
+			 * unidirection acceleration is enabled. TCP gets the same treatment, but only
+			 * when PON is enabled and the connection is handled by the SFE frontend.
 			 */
-			if (nci->protocol == IPPROTO_UDP && ecm_front_end_unidir_accel_en && !(nci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
-				nci->unidir_accel_en = true;
+			if (ecm_front_end_unidir_accel_en && !(nci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
+				if (nci->protocol == IPPROTO_UDP) {
+					nci->unidir_accel_en = true;
+				}
+#if defined(CONFIG_IPQ_PON) && defined(ECM_FRONT_END_PPE_ENABLE)
+				else if (nci->protocol == IPPROTO_TCP && feci->accel_engine == ECM_FRONT_END_ENGINE_SFE &&
+						ppe_drv_is_pon_enable() && nss_pon_plugin_is_registered()) {
+					nci->unidir_accel_en = true;
+				}
+#endif
 			}
-
 			spin_unlock_bh(&ecm_ipv4_lock);
 
 			ci = nci;
@@ -1061,6 +1078,7 @@ done:
 		prevalent_pr.flow_int_pri = skb->int_pri;
 		prevalent_pr.return_int_pri = skb->int_pri;
 	}
+
 	prevalent_pr.accel_mode = ECM_CLASSIFIER_ACCELERATION_MODE_ACCEL;
 	prevalent_pr.timer_group = ci_orig_timer_group = ecm_db_connection_timer_group_get(ci);
 
@@ -1185,10 +1203,8 @@ done:
 					ci, aci, aci->type_get(aci), aci_pr.flow_qos_tag, aci_pr.return_qos_tag, aci_pr.flow_int_pri, aci_pr.return_int_pri);
 			prevalent_pr.flow_qos_tag = aci_pr.flow_qos_tag;
 			prevalent_pr.return_qos_tag = aci_pr.return_qos_tag;
-			if (prevalent_pr.flow_int_pri == 0)
-				prevalent_pr.flow_int_pri = aci_pr.flow_int_pri;
-			if (prevalent_pr.return_int_pri == 0)
-				prevalent_pr.return_int_pri = aci_pr.return_int_pri;
+			prevalent_pr.flow_int_pri = aci_pr.flow_int_pri;
+			prevalent_pr.return_int_pri = aci_pr.return_int_pri;
 			prevalent_pr.process_actions |= ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG;
 		}
 
@@ -1417,6 +1433,7 @@ done:
 			if (update_info) {
 				update_info->sender = sender;
 				update_info->pr = &prevalent_pr;
+				update_info->skb = skb;
 				feci->update_rule(feci, ECM_RULE_UPDATE_TYPE_UNI_DI_QOS, (void *) update_info);
 				kfree(update_info);
 			} else {

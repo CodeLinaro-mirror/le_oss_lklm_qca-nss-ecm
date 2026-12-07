@@ -32,6 +32,8 @@
 #include "ecm_classifier.h"
 #include "ecm_db.h"
 #include "ecm_sdx_stats.h"
+#include "ecm_front_end_types.h"
+#include "ecm_interface.h"
 
 /*
  * Locking of the host_stats database - concurrency control
@@ -70,7 +72,7 @@ DEFINE_SPINLOCK(ecm_sdx_stats_prefix_lock);		/* Protect the lan prefix arrays */
 /*
  * Max per_client message size
  */
-#define ECM_SDX_STATS_PER_CLIENT_MSG_SIZE 128
+#define ECM_SDX_STATS_PER_CLIENT_MSG_SIZE 192
 
 /*
  * Max interface type size
@@ -155,6 +157,7 @@ struct ecm_sdx_stats_info_instance {
  */
 struct ecm_sdx_stats_host_instance {
 	ip_addr_t client_src_addr;		/* host ip address */
+	uint8_t mac_addr[ETH_ALEN];		/* mac address of the host, all-zero if unresolved */
 	uint64_t packet_stat_rx_byte_count;	/* total routed rx_bytes */
 	uint64_t packet_stat_tx_byte_count;	/* total routed tx_bytes */
 	uint64_t prev_stats_rx_byte_cout;	/* prev rx_bytes required for calculation.
@@ -325,6 +328,62 @@ static void ecm_sdx_stats_remove_host_stats(ip_addr_t host_ip)
 }
 
 /*
+ * ecm_sdx_stats_prefix_flush()
+ *	Drop all entries from one or all lan prefix arrays.
+ *
+ * Passing ECM_SDX_STATS_PREFIX_TYPE_MAX flushes every array.
+ */
+static void ecm_sdx_stats_prefix_flush(enum ecm_sdx_stats_prefix_type type)
+{
+	spin_lock_bh(&ecm_sdx_stats_prefix_lock);
+
+	if (type == ECM_SDX_STATS_PREFIX_TYPE_V4 ||
+		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
+		memset(ecm_sdx_stats_instance->v4_prefix, 0,
+			sizeof(ecm_sdx_stats_instance->v4_prefix));
+		ecm_sdx_stats_instance->v4_prefix_count = 0;
+	}
+
+	if (type == ECM_SDX_STATS_PREFIX_TYPE_V6 ||
+		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
+		memset(ecm_sdx_stats_instance->v6_prefix, 0,
+			sizeof(ecm_sdx_stats_instance->v6_prefix));
+		ecm_sdx_stats_instance->v6_prefix_count = 0;
+	}
+
+	if (type == ECM_SDX_STATS_PREFIX_TYPE_IPPT_V4 ||
+		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
+		memset(ecm_sdx_stats_instance->ippt_v4_prefix, 0,
+			sizeof(ecm_sdx_stats_instance->ippt_v4_prefix));
+		ecm_sdx_stats_instance->ippt_v4_prefix_count = 0;
+	}
+
+	spin_unlock_bh(&ecm_sdx_stats_prefix_lock);
+	DEBUG_INFO("flushed lan prefixes type=%d\n", type);
+}
+
+/*
+ * ecm_sdx_stats_flush_host_table()
+ *	Flush all host stats entries from the hash table.
+ */
+static void ecm_sdx_stats_flush_host_table(void)
+{
+	struct ecm_sdx_stats_list *curr = NULL;
+	struct hlist_node *tmp = NULL;
+	int bkt = 0;
+
+	DEBUG_TRACE("flush all host stats entries from the table\n");
+	spin_lock_bh(&ecm_sdx_stats_db_lock);
+	hash_for_each_safe(ecm_sdx_stats_htable, bkt, tmp, curr, ecm_packet_hash_list) {
+		hash_del(&curr->ecm_packet_hash_list);
+		kfree(curr);
+	}
+	ecm_sdx_stats_instance->num_of_pack_stat_nodes_v4 = 0;
+	ecm_sdx_stats_instance->num_of_pack_stat_nodes_v6 = 0;
+	spin_unlock_bh(&ecm_sdx_stats_db_lock);
+}
+
+/*
  * ecm_sdx_stats_ipv4_prefix_match()
  *	Check if host ip falls within a single v4 prefix entry.
  *
@@ -366,6 +425,11 @@ static bool ecm_sdx_stats_ipv6_prefix_match(ip_addr_t host_ip,
 	int partial_idx;
 	uint32_t mask;
 
+	if (prefix > 128) {
+		DEBUG_WARN("invalid ipv6 prefix length=%d\n", prefix);
+		return false;
+	}
+
 	DEBUG_TRACE("In lan_prefix full_prefixes=%d, remaining=%d",
 		full_prefixes, remaining_bits);
 
@@ -379,7 +443,7 @@ static bool ecm_sdx_stats_ipv6_prefix_match(ip_addr_t host_ip,
 		}
 	}
 
-	if (remaining_bits > 0) {
+	if ((remaining_bits > 0) && (full_prefixes < total_prefixes)) {
 		partial_idx = 3 - full_prefixes;
 		mask = (~0U << (32 - remaining_bits));
 		DEBUG_TRACE("host remaning ip_addr=%u,host_ip=%u \n",
@@ -450,6 +514,24 @@ done:
 }
 
 /*
+ * ecm_sdx_stats_resolve_host_mac_addr()
+ *	Resolve the mac address currently associated with a host ip address.
+ *	mac_addr is left as all-zero if it cannot be resolved (e.g. no arp/neighbour entry yet).
+ */
+static void ecm_sdx_stats_resolve_host_mac_addr(ip_addr_t host_ip, uint8_t *mac_addr)
+{
+	bool on_link;
+	ip_addr_t gw_addr;
+	char ip_addr[ECM_IP_ADDR_STR_BUFF_SIZE] = {0};
+
+	memset(mac_addr, 0, ETH_ALEN);
+	if (!ecm_interface_mac_addr_get(host_ip, mac_addr, &on_link, gw_addr, 0)) {
+		ecm_ip_addr_to_string(ip_addr, host_ip);
+		DEBUG_TRACE("Unable to resolve mac address for ip_addr=%s\n", ip_addr);
+	}
+}
+
+/*
  * ecm_sdx_stats_insert_host_stats()
  *	Insert host to classifier db in_case if the host is not already present in db.
  */
@@ -475,6 +557,7 @@ static void ecm_sdx_stats_insert_host_stats(ip_addr_t host_ip, uint64_t host_rx,
 	}
 
 	ECM_IP_ADDR_COPY(packet_list->host_instance.client_src_addr, host_ip);
+	ecm_sdx_stats_resolve_host_mac_addr(host_ip, packet_list->host_instance.mac_addr);
 	packet_list->host_instance.packet_stat_rx_byte_count = host_rx;
 	packet_list->host_instance.packet_stat_tx_byte_count = host_tx;
 	packet_list->host_instance.prev_stats_rx_byte_cout = 0;
@@ -525,8 +608,9 @@ void ecm_sdx_stats_update_all_host_stats(void)
 	uint64_t host_tx = 0;
 	ip_addr_t host_ip;
 	u32 key;
+	ecm_db_iface_type_t iface_type = ecm_sdx_stats_instance->packet_stats_iface_type;
 
-	if(ecm_sdx_stats_instance->packet_stats_iface_type != ECM_DB_IFACE_TYPE_RAWIP) {
+	if(iface_type == ECM_DB_IFACE_TYPE_COUNT) {
 		return;
 	}
 
@@ -536,8 +620,8 @@ void ecm_sdx_stats_update_all_host_stats(void)
 		hash_entry_exists = false;
 		ECM_IP_ADDR_COPY(host_ip, hi->address);
 		ecm_ip_addr_to_string(host_ip_addr, host_ip);
-		host_rx = hi->rx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP];
-		host_tx = hi->tx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP];
+		host_rx = hi->rx_routed_bytes[iface_type];
+		host_tx = hi->tx_routed_bytes[iface_type];
 
 		if(host_rx == 0 && host_tx == 0) {
 			DEBUG_TRACE("host stats are zero for ip=%s \n", host_ip_addr);
@@ -549,7 +633,7 @@ void ecm_sdx_stats_update_all_host_stats(void)
 		 * if it is then just update the corresponding rx and tx bytes
 		 */
 		ecm_sdx_stats_conn_hash(key, host_ip);
-		DEBUG_TRACE("update host stats for host_ip=%s\n", host_ip_addr);
+		DEBUG_TRACE("update host stats for host_ip=%s bh_type=%d \n", host_ip_addr, iface_type);
 		spin_lock_bh(&ecm_sdx_stats_db_lock);
 		hash_for_each_possible(ecm_sdx_stats_htable, curr, ecm_packet_hash_list, key) {
 			if(*(curr->host_instance.client_src_addr) == *(host_ip)) {
@@ -603,15 +687,16 @@ void ecm_sdx_stats_update_host_stats(ip_addr_t host_ip, uint64_t host_rx,
 	uint64_t prev_host_rx = 0;
 	uint64_t prev_host_tx = 0;
 	u32 key;
+	ecm_db_iface_type_t iface_type = ecm_sdx_stats_instance->packet_stats_iface_type;
 
-	if(ecm_sdx_stats_instance->packet_stats_iface_type != ECM_DB_IFACE_TYPE_RAWIP) {
-		DEBUG_TRACE("Packet stats is not supported for non-wwan backhaul\n");
+	if(iface_type == ECM_DB_IFACE_TYPE_COUNT) {
+		DEBUG_TRACE("Packet stats is not supported, bh_type is NULL \n");
 		return;
 	}
 
 	ecm_ip_addr_to_string(ip_addr, host_ip);
-	DEBUG_TRACE("ecm_sdx_stats_update_host_stats for ip_addr=%s host_removed=%d \n",
-			ip_addr, host_removed);
+	DEBUG_TRACE("ecm_sdx_stats_update_host_stats for ip_addr=%s host_removed=%d bh_type=%d \n",
+			ip_addr, host_removed, iface_type);
 
 	/*
 	 * Get the ip address of the host and check if it already present in the list
@@ -667,13 +752,18 @@ void ecm_sdx_stats_update_host_stats(ip_addr_t host_ip, uint64_t host_rx,
 void ecm_sdx_stats_update_per_ip_stats(void)
 {
 	struct ecm_db_host_instance *hi, *hin;
+	ecm_db_iface_type_t iface_type = ecm_sdx_stats_instance->packet_stats_iface_type;
+
+	if(iface_type == ECM_DB_IFACE_TYPE_COUNT) {
+		return;
+	}
 
 	hi = ecm_db_hosts_get_and_ref_first();
 	while(hi) {
 		if(*(ecm_sdx_stats_instance->per_ip_address) == *(hi->address)) {
 			ecm_sdx_stats_update_host_stats(hi->address,
-					hi->rx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP],
-					hi->tx_routed_bytes[ECM_DB_IFACE_TYPE_RAWIP],
+					hi->rx_routed_bytes[iface_type],
+					hi->tx_routed_bytes[iface_type],
 					false);
 			ecm_db_host_deref(hi);
 			break;
@@ -744,8 +834,10 @@ int ecm_sdx_stats_handler_read(void *buffer, size_t *lenp, loff_t *ppos)
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_PER_CLIENT_MSG_SIZE,
 				"\t\t\t<ipv4 "
 				"client_addr=\"%s\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				sip_addr,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			} else {
 				ECM_IP_ADDR_TO_NET_IPV6_ADDR(ip6,
@@ -753,8 +845,10 @@ int ecm_sdx_stats_handler_read(void *buffer, size_t *lenp, loff_t *ppos)
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_PER_CLIENT_MSG_SIZE,
 				"\t\t\t<ipv6 "
 				"client_addr=\"%pI6\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				ip6,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			}
 			bytes += len;
@@ -802,11 +896,27 @@ int ecm_sdx_stats_handler_write(void *buffer, size_t *lenp)
 		goto fail;
 	}
 
-	if (strncmp(token, "RESET_ALL", 9)) {
+	if (!strncmp(token, "RESET_ALL", 9)) {
+		ecm_sdx_stats_reset_all_host_stats();
+	} else if (!strncmp(token, "FLUSH_ALL", 9)) {
+		ecm_sdx_stats_flush_host_table();
+
+		/*
+		 * FLUSH_ALL also drops the LAN/IPPT prefixes, since it is issued
+		 * around a backhaul switch and those prefixes are scoped to
+		 * whichever backhaul was active when they were written.
+		 */
+		ecm_sdx_stats_prefix_flush(ECM_SDX_STATS_PREFIX_TYPE_MAX);
+
+		/*
+		 * Clear the backhaul type as well, so no stats are collected
+		 * until userspace configures the new bh_type.
+		 */
+		ecm_sdx_stats_instance->packet_stats_iface_type = ECM_DB_IFACE_TYPE_COUNT;
+	} else {
 		DEBUG_ERROR("Invalid command passed \n");
 		goto fail;
 	}
-	ecm_sdx_stats_reset_all_host_stats();
 
 	kfree(pfree);
 	return 0;
@@ -868,8 +978,10 @@ int ecm_sdx_stats_per_client_handler_read(void *buffer, size_t *lenp, loff_t *pp
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_MSG_SIZE,
 				"\t\t\t<ipv4 "
 				"client_addr=\"%s\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				sip_addr,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			} else {
 				ECM_IP_ADDR_TO_NET_IPV6_ADDR(ip6,
@@ -877,8 +989,10 @@ int ecm_sdx_stats_per_client_handler_read(void *buffer, size_t *lenp, loff_t *pp
 				len = snprintf(read_buf + bytes, ECM_SDX_STATS_MSG_SIZE,
 				"\t\t\t<ipv6 "
 				"client_addr=\"%pI6\" "
+				"mac_addr=\"%pM\" "
 				"rx_bytes=\"%llu\" tx_bytes=\"%llu\" />\n",
 				ip6,
+				curr->host_instance.mac_addr,
 				rx_bytes, tx_bytes);
 			}
 
@@ -996,40 +1110,13 @@ int ecm_sdx_stats_interface_type_handler_read(void *buffer, size_t *lenp, loff_t
 }
 
 /*
- * ecm_sdx_stats_prefix_flush()
- *	Drop all entries from one or all lan prefix arrays.
- *
- * Passing ECM_SDX_STATS_PREFIX_TYPE_MAX flushes every array.
+ * ecm_sdx_stats_get_interface_type()
+ *	Get the backhaul interface type passed to ecm.
  */
-static void ecm_sdx_stats_prefix_flush(enum ecm_sdx_stats_prefix_type type)
+ecm_db_iface_type_t ecm_sdx_stats_get_interface_type(void)
 {
-	spin_lock_bh(&ecm_sdx_stats_prefix_lock);
-
-	if (type == ECM_SDX_STATS_PREFIX_TYPE_V4 ||
-		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
-		memset(ecm_sdx_stats_instance->v4_prefix, 0,
-			sizeof(ecm_sdx_stats_instance->v4_prefix));
-		ecm_sdx_stats_instance->v4_prefix_count = 0;
-	}
-
-	if (type == ECM_SDX_STATS_PREFIX_TYPE_V6 ||
-		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
-		memset(ecm_sdx_stats_instance->v6_prefix, 0,
-			sizeof(ecm_sdx_stats_instance->v6_prefix));
-		ecm_sdx_stats_instance->v6_prefix_count = 0;
-	}
-
-	if (type == ECM_SDX_STATS_PREFIX_TYPE_IPPT_V4 ||
-		type == ECM_SDX_STATS_PREFIX_TYPE_MAX) {
-		memset(ecm_sdx_stats_instance->ippt_v4_prefix, 0,
-			sizeof(ecm_sdx_stats_instance->ippt_v4_prefix));
-		ecm_sdx_stats_instance->ippt_v4_prefix_count = 0;
-	}
-
-	spin_unlock_bh(&ecm_sdx_stats_prefix_lock);
-	DEBUG_INFO("flushed lan prefixes type=%d\n", type);
+	return ecm_sdx_stats_instance->packet_stats_iface_type;
 }
-
 
 /*
  * ecm_sdx_stats_interface_type_handler_write()
@@ -1065,6 +1152,21 @@ int ecm_sdx_stats_interface_type_handler_write(void *buffer, size_t *lenp)
 
 		if(!strncmp(token, "wwan", 4)) {
 			ecm_sdx_stats_instance->packet_stats_iface_type = ECM_DB_IFACE_TYPE_RAWIP;
+			DEBUG_TRACE("iface_type=%d \n",
+					ecm_sdx_stats_instance->packet_stats_iface_type);
+		} else if(!strncmp(token, "eth", 3)) {
+			/*
+			 * VLAN interfaces are named as an Ethernet interface followed by
+			 * a dot and VLAN ID (for example eth0.100).  Keep their stats
+			 * separate from the parent Ethernet interface.
+			 */
+			if (strchr(token, '.')) {
+				ecm_sdx_stats_instance->packet_stats_iface_type =
+					ECM_DB_IFACE_TYPE_VLAN;
+			} else {
+				ecm_sdx_stats_instance->packet_stats_iface_type =
+					ECM_DB_IFACE_TYPE_ETHERNET;
+			}
 			DEBUG_TRACE("iface_type=%d \n",
 					ecm_sdx_stats_instance->packet_stats_iface_type);
 		} else if(!strncmp(token, "NULL", 4)) {
@@ -1163,14 +1265,14 @@ static int ecm_sdx_stats_ipv6_prefix_add(ip_addr_t ip, uint8_t prefix)
 
 	spin_lock_bh(&ecm_sdx_stats_prefix_lock);
 
-	for (i = 0; i < *count; i++) {
+	for (i = 0; (i < *count) && (i < ECM_SDX_STATS_MAX_LAN_PREFIX); i++) {
 		if (ECM_IP_ADDR_MATCH(arr[i].ip_addr, ip) && arr[i].prefix == prefix) {
 			DEBUG_TRACE("duplicate v6 prefix ignored idx=%u\n", i);
 			goto done;
 		}
 	}
 
-	if (*count == ECM_SDX_STATS_MAX_LAN_PREFIX) {
+	if (*count >= ECM_SDX_STATS_MAX_LAN_PREFIX) {
 		DEBUG_WARN("v6 prefix array full, max=%d\n", ECM_SDX_STATS_MAX_LAN_PREFIX);
 		ret = -ENOSPC;
 		goto done;
@@ -1547,6 +1649,11 @@ int ecm_sdx_stats_init(struct dentry *dentry)
 		DEBUG_ERROR("Failed to allocate memory for packet_instance node\n");
 		return -ENOMEM;
 	}
+
+	/*
+	 * No backhaul configured until userspace writes bh_type.
+	 */
+	ecm_sdx_stats_instance->packet_stats_iface_type = ECM_DB_IFACE_TYPE_COUNT;
 
 	hash_init(ecm_sdx_stats_htable);
 

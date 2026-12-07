@@ -39,6 +39,7 @@
 #include <net/netfilter/nf_conntrack_acct.h>
 #include <net/netfilter/nf_conntrack_helper.h>
 #include <net/netfilter/nf_conntrack_l4proto.h>
+#include <linux/netfilter/nf_conntrack_tcp.h>
 #include <linux/netfilter/nf_conntrack_zones_common.h>
 #include <net/netfilter/nf_conntrack_core.h>
 #include <net/netfilter/nf_conntrack_timeout.h>
@@ -79,6 +80,7 @@
 #include "ecm_front_end_common.h"
 #include "ecm_front_end_ipv4.h"
 #include "ecm_ipa_stats_v4.h"
+#include "ecm_ipa_common.h"
 #include "ecm_ipa_log.h"
 
 #define ECM_IPA_IPV4_PATH "net/ecm/ecm_ipa_ipv4"	/* Default path for sysctl */
@@ -92,30 +94,51 @@ int ecm_ipa_ipv4_accelerated_count = 0;			/* Total offloads */
 int ecm_ipa_ipv4_pending_accel_count = 0;			/* Total pending offloads issued to the IPA / awaiting completion */
 int ecm_ipa_ipv4_pending_decel_count = 0;			/* Total pending deceleration requests issued to the IPA / awaiting completion */
 
-#define ECM_IPA_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(20000)
+/*
+ * Connection stats are synced every ECM_IPA_IPV4_STATS_SYNC_PERIOD using a
+ * stats-only request. Every ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD a full stats +
+ * timestamp request is used instead, as the timestamp flush is costly.
+ *
+ * Rounds are scheduled on a fixed grid of ECM_IPA_IPV4_STATS_SYNC_PERIOD, so
+ * the round duration does not add to the period. The period is 1024ms rather
+ * than 1000ms as it is a multiple of the timer wheel granularity (32ms at
+ * HZ=250), so a timer armed for a grid point is not rounded up past it.
+ */
+#define ECM_IPA_IPV4_STATS_SYNC_PERIOD msecs_to_jiffies(1024)
+#define ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD (20 * ECM_IPA_IPV4_STATS_SYNC_PERIOD)
 #define ECM_IPA_IPV4_STATS_SYNC_UDELAY 4000     /* Delay for 4 ms */
 /*
- * Workqueue for the connection sync
+ * Stats sync buffer, allocated once at init (389 IPv4 flows per request).
+ * The size given to the backend excludes the message header and must fit u16.
+ */
+#define ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE (64 * 1024)
+#define ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE (ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE - \
+	offsetof(struct ipa_ipv4_msg, msg.conn_stats_many))
+/*
+ * Workqueues for connection stats synchronization and close processing.
  */
 struct workqueue_struct *ecm_ipa_ipv4_workqueue;
+struct workqueue_struct *ecm_ipa_ipv4_close_workqueue;
 struct delayed_work ecm_ipa_ipv4_work;
 struct ipa_ipv4_msg *ecm_ipa_ipv4_sync_req_msg;
-static unsigned long int ecm_ipa_ipv4_next_req_time;
-static unsigned long int ecm_ipa_ipv4_roll_check_jiffies;
+static unsigned long int ecm_ipa_ipv4_round_jiffies;		/* Grid point of the current or next round */
+static unsigned long int ecm_ipa_ipv4_next_ts_req_time;		/* Grid point of the next stats + timestamp round */
 static unsigned long int ecm_ipa_ipv4_stats_request_success = 0;	/* Number of success stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_fail = 0;		/* Number of failed stats request */
 static unsigned long int ecm_ipa_ipv4_stats_request_nack = 0;		/* Number of NACK'd stats request */
+static bool ecm_ipa_ipv4_ct_notifier_registered;
+static unsigned long int ecm_ipa_ipv4_stats_ts_request_success = 0;	/* Number of success stats + timestamp request */
 
 /*
  * Limiting the acceleration of connections.
  *
- * By default there is no acceleration limiting.
- * This means that when ECM has more connections (that can be accelerated) than the acceleration
- * engine will allow the ECM will continue to try to accelerate.
- * In this scenario the acceleration engine will begin removal of existing rules to make way for new ones.
- * When the accel_limit_mode is set to FIXED ECM will not permit more rules to be issued than the engine will allow.
+ * Default is FIXED: ECM will not issue more ACCEL creates than the IPA engine
+ * allows. Extra connections fall through to the next AE (SFE) via the
+ * precedence walk instead of being sent to IPA BE and NACKed.
+ * Set to UNLIMITED via /proc/sys/net/ecm/ecm_ipa_ipv4/accel_limit_mode to
+ * revert to the previous unbounded behaviour.
  */
-uint32_t ecm_ipa_ipv4_accel_limit_mode = ECM_FRONT_END_ACCEL_LIMIT_MODE_UNLIMITED;
+uint32_t ecm_ipa_ipv4_accel_limit_mode = ECM_FRONT_END_ACCEL_LIMIT_MODE_FIXED;
 
 /*
  * Locking of the classifier - concurrency control for file global parameters.
@@ -127,6 +150,134 @@ DEFINE_SPINLOCK(ecm_ipa_ipv4_lock);			/* Protect against SMP access between netf
  * IPA driver linkage
  */
 struct ipa_ctx_instance *ecm_ipa_ipv4_mgr = NULL;
+
+struct ecm_ipa_ipv4_close_work {
+	struct work_struct work;
+	u32 serial;
+};
+
+static ecm_front_end_connection_decelerate_method_t ecm_ipa_ipv4_get_decelerate(
+		struct ecm_front_end_connection_instance *feci)
+{
+	ecm_front_end_connection_decelerate_method_t decelerate = NULL;
+
+	spin_lock_bh(&feci->lock);
+	if (feci->accel_engine == ECM_FRONT_END_ENGINE_IPA)
+		decelerate = feci->decelerate;
+	spin_unlock_bh(&feci->lock);
+
+	return decelerate;
+}
+
+static void ecm_ipa_ipv4_close_work(struct work_struct *work)
+{
+	struct ecm_ipa_ipv4_close_work *close_work =
+		container_of(work, struct ecm_ipa_ipv4_close_work, work);
+	struct ecm_db_connection_instance *ci;
+	struct ecm_front_end_connection_instance *feci;
+	ecm_front_end_connection_decelerate_method_t decelerate;
+
+	ci = ecm_db_connection_serial_find_and_ref(close_work->serial);
+	if (!ci)
+		goto done;
+	IPAFEDBG_LOW("%px: IPv4 CT close: decelerating conn serial:%u\n",
+			ci, close_work->serial);
+
+	feci = ecm_db_connection_front_end_get_and_ref(ci);
+	if (feci) {
+		decelerate = ecm_ipa_ipv4_get_decelerate(feci);
+		if (decelerate)
+			decelerate(feci);
+		ecm_front_end_connection_deref(feci);
+	}
+	ecm_db_connection_deref(ci);
+
+done:
+	kfree(close_work);
+}
+
+static void ecm_ipa_ipv4_queue_close(struct nf_conn *ct)
+{
+	struct ecm_db_connection_instance *ci, *next_ci;
+	struct ecm_front_end_connection_instance *feci;
+	struct ecm_ipa_ipv4_close_work *close_work;
+
+	ci = ecm_db_connection_ipv4_from_ct_get_and_ref(ct);
+	if (!ci || !ecm_ipa_ipv4_close_workqueue) {
+		if (ci)
+			ecm_db_connection_deref(ci);
+		return;
+	}
+
+	do {
+		next_ci = ecm_db_connection_find_and_ref_hash_next(ci);
+		feci = ecm_db_connection_front_end_get_and_ref(ci);
+		if (feci && ecm_ipa_ipv4_get_decelerate(feci)) {
+			spin_lock_bh(&feci->lock);
+			if (feci->accel_mode == ECM_FRONT_END_ACCELERATION_MODE_ACCEL) {
+				close_work = kzalloc(sizeof(*close_work), GFP_ATOMIC);
+				if (close_work) {
+					close_work->serial = ecm_db_connection_serial_get(ci);
+					INIT_WORK(&close_work->work, ecm_ipa_ipv4_close_work);
+					if (!queue_work(ecm_ipa_ipv4_close_workqueue, &close_work->work))
+						kfree(close_work);
+				}
+			}
+			spin_unlock_bh(&feci->lock);
+			IPAFEDBG_LOW("%px: IPv4 CT close: IPA conn serial:%u\n",
+					ci, ecm_db_connection_serial_get(ci));
+		}
+		if (feci)
+			ecm_front_end_connection_deref(feci);
+		ecm_db_connection_deref(ci);
+		ci = next_ci;
+	} while (ci);
+}
+
+static bool ecm_ipa_ipv4_tcp_closing(struct nf_conn *ct)
+{
+	bool closing;
+	u8 state;
+
+	spin_lock_bh(&ct->lock);
+	state = ct->proto.tcp.state;
+	switch (state) {
+	case TCP_CONNTRACK_FIN_WAIT:
+	case TCP_CONNTRACK_CLOSE_WAIT:
+	case TCP_CONNTRACK_LAST_ACK:
+	case TCP_CONNTRACK_TIME_WAIT:
+	case TCP_CONNTRACK_CLOSE:
+		closing = true;
+		break;
+	default:
+		closing = false;
+		break;
+	}
+	spin_unlock_bh(&ct->lock);
+
+	return closing;
+}
+
+static int ecm_ipa_ipv4_conntrack_event(struct notifier_block *this,
+		unsigned long events, void *ptr)
+{
+	struct nf_ct_event *item = ptr;
+	struct nf_conn *ct = item ? item->ct : NULL;
+
+	if (!ct || !(events & (1 << IPCT_PROTOINFO)) ||
+	    nf_ct_l3num(ct) != AF_INET ||
+	    ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum != IPPROTO_TCP ||
+	    !ecm_ipa_ipv4_tcp_closing(ct))
+		return NOTIFY_DONE;
+
+	IPAFEDBG_LOW("%px: IPv4 TCP CT closing event\n", ct);
+	ecm_ipa_ipv4_queue_close(ct);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block ecm_ipa_ipv4_conntrack_notifier = {
+	.notifier_call = ecm_ipa_ipv4_conntrack_event,
+};
 
 static unsigned long ecm_ipa_ipv4_accel_cmd_time_avg_samples = 0;	/* Sum of time taken for the set of accel command samples, used to compute average time for an accel command to complete */
 static unsigned long ecm_ipa_ipv4_accel_cmd_time_avg_set = 1;	/* How many samples in the set */
@@ -189,8 +340,13 @@ void ecm_ipa_ipv4_decel_done_time_update(struct ecm_front_end_connection_instanc
 /*
  * ecm_ipa_ipv4_process_one_conn_sync_msg()
  *	handle one conn from the IPA.
+ *
+ *	stats_only is true for a stats-only sync (no timestamp). Such a sync carries
+ *	no inc_ticks, so the defunct timer touch and the conntrack timeout bump are
+ *	left to the stats + timestamp sync. This keeps the elapsed time applied to
+ *	the conntrack timeout covering the full timestamp sync period.
  */
-static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sync)
+static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sync, bool stats_only)
 {
 	struct nf_conntrack_tuple_hash *h;
 	struct nf_conntrack_tuple tuple;
@@ -326,7 +482,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	 */
 	elapsed = ecm_db_connection_elapsed_defunct_timer(ci);
 	if (elapsed < 0) {
-		IPAFEDBG("%px: conn serial:%u IPv4 defunct timer expired/invalid %pI4n:%d -> %pI4n:%d - no further sync\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 defunct timer expired/invalid %pI4n:%d -> %pI4n:%d - no further sync\n",
 				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -340,7 +496,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	/*
 	 * Keep connection alive and updated
 	 */
-	if (!ecm_db_connection_defunct_timer_touch(ci)) {
+	if (!stats_only && !ecm_db_connection_defunct_timer_touch(ci)) {
 		ecm_db_connection_deref(ci);
 		goto sync_conntrack;
 	}
@@ -352,8 +508,8 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 
 	if (from_tx_packet_count || to_tx_packet_count) {
 		/* UL = FROM->TO, DL = TO->FROM; from_/to_ counters swapped on DL-init. */
-		IPAFEDBG_LOW("%px: sync stats %pI4n:%d <-> %pI4n:%d [%s-case]\n",
-				ci,
+		IPAFEDBG_LOW("%px: sync stats serial:%u %pI4n:%d <-> %pI4n:%d [%s-case]\n",
+				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident),
 				ipa_uplink_case ? "UL" : "DL");
@@ -429,7 +585,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 		 * terminated by the ecm.
 		 * NOTE: We take no action here since that is performed by the destroy message ack.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv4 ECM final sync reason:%d %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 ECM final sync reason:%d %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id, sync->reason,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -455,7 +611,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 		/*
 		 * IPA has ended acceleration without instruction from the ECM.
 		 */
-		IPAFEDBG("%px: conn serial:%u IPv4 IPA final sync reason:%d cause:%d %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 IPA final sync reason:%d cause:%d %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id, sync->reason, sync->cause,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -475,7 +631,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv4_neigh_get(from_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for %pI4n not found\n", &from_ip_be);
+				IPAFEDBG_LOW("Neighbour entry for %pI4n not found\n", &from_ip_be);
 			} else {
 				if (from_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for %pI4n: %px\n", &from_ip_be, neigh);
@@ -490,7 +646,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 			 */
 			neigh = ecm_interface_ipv4_neigh_get(to_ip);
 			if (!neigh) {
-				IPAFEWARN("Neighbour entry for %pI4n not found\n", &to_ip_be);
+				IPAFEDBG_LOW("Neighbour entry for %pI4n not found\n", &to_ip_be);
 			} else {
 				if (to_tx_packet_count) {
 					IPAFEDBG_LOW("Neighbour entry event send for %pI4n: %px\n", &to_ip_be, neigh);
@@ -506,7 +662,7 @@ static void ecm_ipa_ipv4_process_one_conn_sync_msg(struct ipa_ipv4_conn_sync *sy
 	 * If connection should be re-generated then we need to force a deceleration
 	 */
 	if (unlikely(ecm_db_connection_regeneration_required_peek(ci))) {
-		IPAFEDBG("%px: conn serial:%u IPv4 generation changing - terminating acceleration %pI4n:%d -> %pI4n:%d\n",
+		IPAFEDBG_LOW("%px: conn serial:%u IPv4 generation changing - terminating acceleration %pI4n:%d -> %pI4n:%d\n",
 				ci, sync->flow_rule_id,
 				&sync->flow_ip, ntohs(sync->flow_ident),
 				&sync->return_ip, ntohs(sync->return_ident));
@@ -545,7 +701,7 @@ sync_conntrack:
 	 */
 	h = nf_conntrack_find_get(&init_net, &nf_ct_zone_dflt, &tuple);
 	if (!h) {
-		IPAFEWARN("%px: IPA Sync: no conntrack connection\n", sync);
+		IPAFEDBG_LOW("%px: IPA Sync: no conntrack connection\n", sync);
 
 		/*
 		 * conntrack entry is gone but ECM may still have this connection
@@ -558,7 +714,7 @@ sync_conntrack:
 							       ntohs(flow_ident),
 							       ntohs(return_ident_xlate));
 		if (ci) {
-			IPAFEWARN("%px: IPA Sync: defuncting orphaned ECM connection %px"
+			IPAFEDBG("%px: IPA Sync: defuncting orphaned ECM connection %px"
 				  " (conntrack gone, proto=%d src=%pI4n:%d dst=%pI4n:%d)\n",
 				  sync, ci, sync->protocol,
 				  &sync->flow_ip, ntohs(flow_ident),
@@ -587,7 +743,7 @@ sync_conntrack:
 	 * fall through to byte/packet accounting so we do not drop counts on
 	 * entries whose Time_Stamp did not move this sync interval.
 	 */
-	if (!test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
+	if (!stats_only && !test_bit(IPS_FIXED_TIMEOUT_BIT, &ct->status)) {
 		if (sync->inc_ticks) {
 			/*
 			 * Convert ms ticks from the IPA to jiffies. We know that inc_ticks is small
@@ -717,7 +873,7 @@ static void ecm_ipa_ipv4_stats_sync_callback(void *app_data, struct ipa_ipv4_msg
 		IPAFEDBG_LOW("Ignoring nim: %px - not sync: %d", nim, nim->cm.type);
 		return;
 	}
-	ecm_ipa_ipv4_process_one_conn_sync_msg(&nim->msg.conn_stats);
+	ecm_ipa_ipv4_process_one_conn_sync_msg(&nim->msg.conn_stats, false);
 }
 
 /*
@@ -843,9 +999,9 @@ static ssize_t ecm_ipa_ipv4_get_stats_request_counter(struct file *file,
 		return -ENOMEM;
 	}
 
-	ret = snprintf(buf, (ssize_t)PAGE_SIZE, "success=%lu\tfail=%lu\tnack=%lu\t\n",
+	ret = snprintf(buf, (ssize_t)PAGE_SIZE, "success=%lu\tfail=%lu\tnack=%lu\tts_success=%lu\t\n",
 			ecm_ipa_ipv4_stats_request_success, ecm_ipa_ipv4_stats_request_fail,
-			ecm_ipa_ipv4_stats_request_nack);
+			ecm_ipa_ipv4_stats_request_nack, ecm_ipa_ipv4_stats_ts_request_success);
 	if (ret < 0) {
 		kfree(buf);
 		return -EFAULT;
@@ -862,6 +1018,24 @@ static ssize_t ecm_ipa_ipv4_get_stats_request_counter(struct file *file,
 static struct file_operations ecm_ipa_ipv4_stats_request_counter_fops = {
 	.read = ecm_ipa_ipv4_get_stats_request_counter,
 };
+
+/*
+ * ecm_ipa_ipv4_queue_next_round()
+ *	Queue the stats sync work for the next grid point, skipping the missed ones.
+ *
+ * The timer is armed one tick before the grid point, which the timer wheel
+ * rounds up to the grid point itself.
+ */
+static void ecm_ipa_ipv4_queue_next_round(void)
+{
+	unsigned long int now = jiffies;
+
+	do {
+		ecm_ipa_ipv4_round_jiffies += ECM_IPA_IPV4_STATS_SYNC_PERIOD;
+	} while (time_after_eq(now, ecm_ipa_ipv4_round_jiffies - 1));
+
+	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ecm_ipa_ipv4_round_jiffies - 1 - now);
+}
 
 /*
  * ecm_ipa_ipv4_connection_sync_many_callback()
@@ -881,18 +1055,26 @@ static void ecm_ipa_ipv4_connection_sync_many_callback(void *app_data, struct ip
 
 	if (nim->cm.response == IPA_CMN_RESPONSE_ACK) {
 		for (i = 0; i < nicsm->count; i++) {
-			ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm->conn_sync[i]);
+			ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm->conn_sync[i],
+					nim->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG);
 		}
 		ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index = nicsm->next;
 	} else {
 		/*
 		 * We get a NACK from FW, which should not happen, restart the request
 		 */
-		IPAFEWARN("IPv4 conn stats request failed, restarting\n");
+		IPAFEERR("IPv4 conn stats request failed, restarting\n");
 		ecm_ipa_ipv4_stats_request_nack++;
+		if (ecm_ipa_ipv4_sync_req_msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_MSG)
+			ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies;
 		ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index = 0;
 	}
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
+
+	if (ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many.index != 0) {
+		queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
+	} else {
+		ecm_ipa_ipv4_queue_next_round();
+	}
 }
 
 /*
@@ -907,7 +1089,7 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 	struct ipa_ipv4_conn_sync_many_msg *nicsm_req = &ecm_ipa_ipv4_sync_req_msg->msg.conn_stats_many;
 	ipa_tx_status_t ipa_tx_status;
 	int retry = 3, i = 0;
-	unsigned long int current_jiffies;
+	bool stats_only;
 
 	spin_lock_bh(&ecm_ipa_ipv4_lock);
 	if (ecm_ipa_ipv4_accelerated_count == 0) {
@@ -920,22 +1102,25 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 	usleep_range(ECM_IPA_IPV4_STATS_SYNC_UDELAY - 100, ECM_IPA_IPV4_STATS_SYNC_UDELAY);
 
 	/*
-	 * If index is 0, we are starting a new round, but if we still have time remain
-	 * in this round, sleep until it ends
+	 * If index is 0, we are starting a new round
 	 */
 	if (nicsm_req->index == 0) {
-		current_jiffies = jiffies;
-
-		if (time_is_after_jiffies(ecm_ipa_ipv4_roll_check_jiffies))  {
-			ecm_ipa_ipv4_next_req_time = jiffies + ECM_IPA_IPV4_STATS_SYNC_PERIOD;
+		/*
+		 * The request type is chosen once per round so that all the pages of a
+		 * round are of the same type. Every ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD
+		 * request stats + timestamp, otherwise request stats only. The grid
+		 * point is used rather than jiffies so that the work latency cannot
+		 * push the stats + timestamp request to a later round.
+		 */
+		if (time_after_eq(ecm_ipa_ipv4_round_jiffies, ecm_ipa_ipv4_next_ts_req_time)) {
+			ecm_ipa_ipv4_sync_req_msg->cm.type = IPA_TX_CONN_STATS_SYNC_MANY_MSG;
+			ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies + ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD;
+		} else {
+			ecm_ipa_ipv4_sync_req_msg->cm.type = IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG;
 		}
-
-		if (time_after(ecm_ipa_ipv4_next_req_time, current_jiffies)) {
-			msleep(jiffies_to_msecs(ecm_ipa_ipv4_next_req_time - current_jiffies));
-		}
-		ecm_ipa_ipv4_roll_check_jiffies = jiffies;
-		ecm_ipa_ipv4_next_req_time = ecm_ipa_ipv4_roll_check_jiffies + ECM_IPA_IPV4_STATS_SYNC_PERIOD;
 	}
+
+	stats_only = (ecm_ipa_ipv4_sync_req_msg->cm.type == IPA_TX_CONN_STATS_SYNC_MANY_STATS_ONLY_MSG);
 
 	while (retry) {
 		if (ecm_ipv4_terminate_pending) {
@@ -944,8 +1129,11 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 		ipa_tx_status = ipa_be_ipv4_send_request(ecm_ipa_ipv4_mgr, ecm_ipa_ipv4_sync_req_msg);
 		if (ipa_tx_status == IPA_TX_SUCCESS) {
 			ecm_ipa_ipv4_stats_request_success++;
+			if (!stats_only) {
+				ecm_ipa_ipv4_stats_ts_request_success++;
+			}
         		for (i = 0; i < nicsm_req->count; i++) {
-    				ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm_req->conn_sync[i]);
+    				ecm_ipa_ipv4_process_one_conn_sync_msg(&nicsm_req->conn_sync[i], stats_only);
         		}
 
 			nicsm_req->count = 0;
@@ -954,7 +1142,7 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
 				queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, 0);
 			} else {
 				nicsm_req->index = 0;
-				queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+				ecm_ipa_ipv4_queue_next_round();
 			}
 			return;
 		} else {
@@ -965,13 +1153,20 @@ static void ecm_ipa_ipv4_stats_sync_req_work(struct work_struct *work)
                 }
 	}
 
+	/*
+	 * If a stats + timestamp round did not complete, do it again in the next round
+	 */
+	if (!stats_only) {
+		ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies;
+	}
+
 reschedule:
 	/*
 	 * TX failed after retries, reschedule ourselves with fresh start
 	 */
 	nicsm_req->count = 0;
 	nicsm_req->index = 0;
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_queue_next_round();
 }
 
 /*
@@ -985,7 +1180,8 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 	/*
 	 * Setup the connection sync msg/work/workqueue
 	 */
-	ecm_ipa_ipv4_sync_req_msg = kzalloc(PAGE_SIZE, GFP_KERNEL);
+	BUILD_BUG_ON(ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE > U16_MAX);
+	ecm_ipa_ipv4_sync_req_msg = kzalloc(ECM_IPA_IPV4_STATS_SYNC_BUF_SIZE, GFP_KERNEL);
 	if (!ecm_ipa_ipv4_sync_req_msg) {
 		return false;
 	}
@@ -1002,15 +1198,31 @@ static bool ecm_ipa_ipv4_sync_queue_init(void)
 	 * Start with index 0 and calculate the size of the conn stats array
 	 */
 	nicsm->index = 0;
-	nicsm->size = PAGE_SIZE;
+	nicsm->size = ECM_IPA_IPV4_STATS_SYNC_MANY_SIZE;
+
+	/*
+	 * Align the rounds to the grid. The first stats + timestamp round is due
+	 * one timestamp sync period from now.
+	 */
+	ecm_ipa_ipv4_round_jiffies = rounddown(jiffies, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_next_ts_req_time = ecm_ipa_ipv4_round_jiffies + ECM_IPA_IPV4_STATS_TS_SYNC_PERIOD;
 
 	ecm_ipa_ipv4_workqueue = create_singlethread_workqueue("ecm_ipa_ipv4_workqueue");
 	if (!ecm_ipa_ipv4_workqueue) {
 		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
+		return false;
+	}
+	ecm_ipa_ipv4_close_workqueue = create_singlethread_workqueue("ecm_ipa_ipv4_close_workqueue");
+	if (!ecm_ipa_ipv4_close_workqueue) {
+		destroy_workqueue(ecm_ipa_ipv4_workqueue);
+		ecm_ipa_ipv4_workqueue = NULL;
+		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
 		return false;
 	}
 	INIT_DELAYED_WORK(&ecm_ipa_ipv4_work, ecm_ipa_ipv4_stats_sync_req_work);
-	queue_delayed_work(ecm_ipa_ipv4_workqueue, &ecm_ipa_ipv4_work, ECM_IPA_IPV4_STATS_SYNC_PERIOD);
+	ecm_ipa_ipv4_queue_next_round();
 
 	return true;
 }
@@ -1024,9 +1236,19 @@ static void ecm_ipa_ipv4_sync_queue_exit(void)
 	/*
 	 * Cancel the conn sync req work and destroy workqueue
 	 */
-	cancel_delayed_work_sync(&ecm_ipa_ipv4_work);
-	destroy_workqueue(ecm_ipa_ipv4_workqueue);
-	kfree(ecm_ipa_ipv4_sync_req_msg);
+	if (ecm_ipa_ipv4_workqueue) {
+		cancel_delayed_work_sync(&ecm_ipa_ipv4_work);
+		destroy_workqueue(ecm_ipa_ipv4_workqueue);
+		ecm_ipa_ipv4_workqueue = NULL;
+	}
+	if (ecm_ipa_ipv4_close_workqueue) {
+		destroy_workqueue(ecm_ipa_ipv4_close_workqueue);
+		ecm_ipa_ipv4_close_workqueue = NULL;
+	}
+	if (ecm_ipa_ipv4_sync_req_msg) {
+		kfree(ecm_ipa_ipv4_sync_req_msg);
+		ecm_ipa_ipv4_sync_req_msg = NULL;
+	}
 }
 
 /*
@@ -1197,33 +1419,28 @@ static struct ctl_table ecm_ipa_ipv4_ctl_table[] = {
 int ecm_ipa_ipv4_init(struct dentry *dentry)
 {
 	int result = -1;
+	bool sync_queue_ready = false;
+	bool ipa_registered = false;
 
 	struct dentry *ecm_stats_dentry = NULL;
-
-	if(log_buf == NULL) {
-		log_buf = ipc_log_context_create(50, "ipa_fe", 0x10000);
-	 	if (log_buf == NULL)
-			pr_err("failed to create IPC IPA FE log, continue...\n");
-	}
-
-	if(log_buf_low == NULL) {
-		log_buf_low = ipc_log_context_create(50, "ipa_fe_low", 0x10000);
- 		if (log_buf_low == NULL)
-			pr_err("failed to create IPC IPA FE low log, continue...\n");
-	}
 
 	if (!ecm_front_end_is_feature_supported(ECM_FE_FEATURE_IPA)) {
 		IPAFEERR("IPA IPv4 is disabled\n");
 		return 0;
 	}
 
+	ecm_ipa_common_ipc_log_init();
+
 	IPAFEDBG("ECM IPA IPv4 init\n");
 
 
 	if (!ecm_debugfs_create_dir("ecm_ipa_ipv4", dentry, &ecm_ipa_ipv4_dentry)) {
 		IPAFEERR_RL("Failed to create ecm ipa ipv4 directory in debugfs\n");
+		ecm_ipa_common_ipc_log_exit();
 		return result;
 	}
+
+	ecm_ipa_common_diag_low_debugfs_init(dentry);
 
 	ecm_ipa_ipv4_ctl_table_header = register_sysctl(ECM_IPA_IPV4_PATH, ecm_ipa_ipv4_ctl_table);
 	if (!ecm_ipa_ipv4_ctl_table_header) {
@@ -1288,7 +1505,21 @@ int ecm_ipa_ipv4_init(struct dentry *dentry)
 		IPAFEERR("Failed to init queue\n");
 		goto task_cleanup;
 	}
+	sync_queue_ready = true;
 	ecm_ipa_ipv4_mgr = ipa_ipv4_notify_register(ecm_ipa_ipv4_stats_sync_callback, ecm_ipa_ipv4_connection_sync_many_callback, NULL);
+	if (!ecm_ipa_ipv4_mgr) {
+		IPAFEERR("Failed to register with IPA\n");
+		goto task_cleanup;
+	}
+	ipa_registered = true;
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (nf_conntrack_register_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier)) {
+		IPAFEWARN("Failed to register IPv4 TCP state notifier\n");
+	} else {
+		ecm_ipa_ipv4_ct_notifier_registered = true;
+	}
+#endif
 
 #ifdef ECM_MULTICAST_ENABLE
 #ifndef ECM_FRONT_END_NSS_ENABLE
@@ -1302,11 +1533,28 @@ int ecm_ipa_ipv4_init(struct dentry *dentry)
 
 task_cleanup:
 
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (ecm_ipa_ipv4_ct_notifier_registered) {
+		nf_conntrack_unregister_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier);
+		ecm_ipa_ipv4_ct_notifier_registered = false;
+	}
+#endif
+	if (ipa_registered) {
+		if (ecm_ipa_ipv4_close_workqueue)
+			flush_workqueue(ecm_ipa_ipv4_close_workqueue);
+		ipa_ipv4_notify_unregister();
+		ipa_registered = false;
+	}
+	if (sync_queue_ready) {
+		ecm_ipa_ipv4_sync_queue_exit();
+	}
 	if (ecm_ipa_ipv4_ctl_table_header) {
 		unregister_sysctl_table(ecm_ipa_ipv4_ctl_table_header);
 		ecm_ipa_ipv4_ctl_table_header = NULL;
 	}
 	ecm_debugfs_remove_recursive(ecm_ipa_ipv4_dentry);
+	ecm_ipa_common_ipc_log_exit();
 	return result;
 }
 EXPORT_SYMBOL(ecm_ipa_ipv4_init);
@@ -1327,6 +1575,15 @@ void ecm_ipa_ipv4_exit(void)
 #endif
 #endif
 	IPAFEDBG("ECM IPA IPv4 Module exit\n");
+#ifdef CONFIG_NF_CONNTRACK_CHAIN_EVENTS
+	if (ecm_ipa_ipv4_ct_notifier_registered) {
+		nf_conntrack_unregister_notifier(&init_net,
+			&ecm_ipa_ipv4_conntrack_notifier);
+		ecm_ipa_ipv4_ct_notifier_registered = false;
+	}
+#endif
+	if (ecm_ipa_ipv4_close_workqueue)
+		flush_workqueue(ecm_ipa_ipv4_close_workqueue);
 	ipa_ipv4_notify_unregister();
 	ecm_ipa_ipv4_sync_queue_exit();
 
@@ -1341,5 +1598,7 @@ void ecm_ipa_ipv4_exit(void)
 	if (ecm_ipa_ipv4_dentry) {
 		ecm_debugfs_remove_recursive(ecm_ipa_ipv4_dentry);
 	}
+
+	ecm_ipa_common_ipc_log_exit();
 }
 EXPORT_SYMBOL(ecm_ipa_ipv4_exit);

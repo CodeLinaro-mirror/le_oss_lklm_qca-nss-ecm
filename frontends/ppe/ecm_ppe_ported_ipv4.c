@@ -468,11 +468,12 @@ static void ecm_ppe_ported_ipv4_connection_accelerate(struct ecm_front_end_conne
 	bool rule_invalid;
 	bool is_defunct = false;
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-	int32_t bottom_iface_id;
 	bool is_ppeq = false;
+	bool is_flow_wifi = false, is_return_wifi = false;
+	bool is_flow_host_qos = false, is_return_host_qos = false;
+	int32_t flow_qdisc_iface_idx;
+	int32_t return_qdisc_iface_idx;
 #endif
-	bool is_flow_dl_vp = false, is_return_dl_vp = false;
-	int err = -1;
 	uint8_t dest_mac_xlate[ETH_ALEN];
 	ecm_db_direction_t ecm_dir;
 	ecm_front_end_acceleration_mode_t result_mode;
@@ -618,31 +619,52 @@ static void ecm_ppe_ported_ipv4_connection_accelerate(struct ecm_front_end_conne
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 		if (ecm_front_end_common_intf_qdisc_check(iface_id, &is_ppeq) && !is_ppeq) {
 			/*
-			 * if is_flow_dl_vp is already set to true that means there is already linux qdisc
-			 * found on DL flows and this is another qdisc so reject this flow, since
-			 * we dont support more than one qdisc in the hierarchy. If is_flow_dl_vp
-			 * is false then go ahead and find whether this is ppe-vp DL flow, if yes
-			 * then accept the flow otherwise reject it since Linux qdisc is present
-			 * but flow is not ppe-vp DL.
+			 * if is_flow_wifi or is_flow_host_qos is already set to true that means
+			 * there is already linux qdisc found in the interface hierarchy and this is
+			 * another qdisc, so reject this flow as we dont support more than one qdisc
+			 * in the hierarchy.
 			 */
-			if (!is_flow_dl_vp) {
-				bottom_iface_id = ecm_db_iface_interface_identifier_get(from_ifaces[from_ifaces_first]);
-				is_flow_dl_vp = ecm_front_end_common_check_dl_vp_qdisc(bottom_iface_id);
-				if (is_flow_dl_vp) {
-					goto process_next_iface_flow;
-				}
+			if (is_flow_wifi || is_flow_host_qos) {
+				ecm_ppe_stats_v4_inc(feci, ECM_PPE_STATS_V4_EXCEPTION_PORTED, ECM_PPE_STATS_V4_EXCEPTION_PORTED_FROM_IFACE_QDISC_UNSUPPORTED);
+				DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+						feci, iface_id, ii_type, ii_name);
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				goto ported_accel_bad_rule;
 			}
 
+			/*
+			 * Determine if this is ppe-vp/DS flow and accept it.
+			 */
+			is_flow_wifi = ecm_front_end_common_check_wifi_qdisc(from_iface_id);
+			if (is_flow_wifi) {
+				flow_qdisc_iface_idx = list_index;
+				goto process_next_iface_flow;
+			}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+			/*
+			 * Determine if we can use host assisted qdisc processing for this flow.
+			 * It should not be a tunnel or wlan flow.
+			 */
+			if (!(ci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_FLOW) && !(ecm_front_end_common_check_if_vap(iface_id))) {
+				flow_qdisc_iface_idx = list_index;
+				is_flow_host_qos = true;
+				goto process_next_iface_flow;
+			}
+#endif
 			ecm_ppe_stats_v4_inc(feci, ECM_PPE_STATS_V4_EXCEPTION_PORTED, ECM_PPE_STATS_V4_EXCEPTION_PORTED_FROM_IFACE_QDISC_UNSUPPORTED);
-			DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+			DEBUG_TRACE("%px: PPE doesn't support host assisted qdisc for this flow:(%d) type:%d(%s) interface",
 					feci, iface_id, ii_type, ii_name);
 			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
 			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
 			goto ported_accel_bad_rule;
+
 		}
 
 process_next_iface_flow:
 #endif
+
 		/*
 		 * Extract information from this interface type if it is applicable to the rule.
 		 * Conflicting information may cause accel to be unsupported.
@@ -844,7 +866,7 @@ process_next_iface_flow:
 			/*
 			 * If the IPsec flow is a decapsulation (outer) flow, set rule_flags to IPSEC_DECAP.
 			 */
-			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER)) {
+			if (ecm_db_connection_flag_check(feci->ci, ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW)) {
 				pd4rc->rule_flags |= PPE_DRV_V4_RULE_FLAG_IPSEC_DECAP_FLOW;
 			}
 #else
@@ -1046,27 +1068,47 @@ process_next_iface_flow:
 #ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 		if (ecm_front_end_common_intf_qdisc_check(iface_id, &is_ppeq) && !is_ppeq) {
 			/*
-			 * if is_flow_dl_vp is already set to true that means there is already linux qdisc
-			 * found on DL flows and this is another qdisc so reject this flow, since
-			 * we dont support more than one qdisc in the hierarchy. If is_flow_dl_vp
-			 * is false then go ahead and find whether this is ppe-vp DL flow, if yes
-			 * then accept the flow otherwise reject it since Linux qdisc is present
-			 * but flow is not ppe-vp DL.
+			 * if is_return_wifi or is_return_host_qos is already set to true that means
+			 * there is already linux qdisc found in the interface hierarchy and this is
+			 * another qdisc, so reject this flow as we dont support more than one qdisc
+			 * in the hierarchy.
 			 */
-			if (!is_return_dl_vp) {
-				bottom_iface_id = ecm_db_iface_interface_identifier_get(to_ifaces[to_ifaces_first]);
-				is_return_dl_vp = ecm_front_end_common_check_dl_vp_qdisc(bottom_iface_id);
-				if (is_return_dl_vp) {
-					goto process_next_iface_return;
-				}
+			if (is_return_wifi || is_return_host_qos) {
+				ecm_ppe_stats_v4_inc(feci, ECM_PPE_STATS_V4_EXCEPTION_PORTED, ECM_PPE_STATS_V4_EXCEPTION_PORTED_TO_IFACE_QDISC_UNSUPPORTED);
+				DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+						feci, iface_id, ii_type, ii_name);
+				ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+				ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+				goto ported_accel_bad_rule;
 			}
 
+			/*
+			 * Determine if this is ppe-vp/DS flow and accept it.
+			 */
+			is_return_wifi = ecm_front_end_common_check_wifi_qdisc(to_iface_id);
+			if (is_return_wifi) {
+				return_qdisc_iface_idx = list_index;
+				goto process_next_iface_return;
+			}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+			/*
+			 * Determine if we can use host assisted qdisc processing for this flow.
+			 * It should not be a tunnel or wlan flow.
+			 */
+			if (!(ci->flags & ECM_DB_CONNECTION_FLAGS_TUNNEL_FLOW) && !(ecm_front_end_common_check_if_vap(iface_id))) {
+				return_qdisc_iface_idx = list_index;
+				is_return_host_qos = true;
+				goto process_next_iface_return;
+			}
+#endif
 			ecm_ppe_stats_v4_inc(feci, ECM_PPE_STATS_V4_EXCEPTION_PORTED, ECM_PPE_STATS_V4_EXCEPTION_PORTED_TO_IFACE_QDISC_UNSUPPORTED);
-			DEBUG_TRACE("%px: PPE doesn't support qdisc for this flow:(%d) type:%d(%s) interface",
+			DEBUG_TRACE("%px: PPE doesn't support host assisted qdisc for this flow:(%d) type:%d(%s) interface",
 					feci, iface_id, ii_type, ii_name);
 			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
 			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
 			goto ported_accel_bad_rule;
+
 		}
 
 process_next_iface_return:
@@ -1424,24 +1466,10 @@ process_next_iface_return:
 	 * Set up the flow and return qos tags
 	 */
 	if (pr->process_actions & ECM_CLASSIFIER_PROCESS_ACTION_QOS_TAG) {
-
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-		int32_t to_ppe_qos_intf = ecm_db_iface_interface_identifier_get(to_ifaces[to_ifaces_first]);
-		int32_t from_ppe_qos_intf = ecm_db_iface_interface_identifier_get(from_ifaces[from_ifaces_first]);
-#endif
 		pd4rc->qos_rule.flow_int_pri = (uint8_t)pr->flow_int_pri;
 		pd4rc->qos_rule.return_int_pri = (uint8_t)pr->return_int_pri;
 		pd4rc->qos_rule.qos_valid_flags |= PPE_DRV_VALID_FLAG_FLOW_PPE_QOS;
 		pd4rc->qos_rule.qos_valid_flags |= PPE_DRV_VALID_FLAG_RETURN_PPE_QOS;
-#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
-		if (ecm_front_end_common_intf_qdisc_check(to_ppe_qos_intf, &is_ppeq) && is_ppeq) {
-			pd4rc->qos_rule.flow_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net, to_ppe_qos_intf), pr->flow_qos_tag);
-		}
-
-		if (ecm_front_end_common_intf_qdisc_check(from_ppe_qos_intf, &is_ppeq) && is_ppeq) {
-			pd4rc->qos_rule.return_int_pri = ppe_drv_qos_int_pri_get(dev_get_by_index(&init_net, from_ppe_qos_intf), pr->return_qos_tag);
-		}
-#endif
 
 		pd4rc->qos_rule.flow_qos_tag = (uint32_t)pr->flow_qos_tag;
 		pd4rc->qos_rule.return_qos_tag = (uint32_t)pr->return_qos_tag;
@@ -1732,36 +1760,99 @@ process_next_iface_return:
 #endif
 	}
 
+#ifdef ECM_FRONT_END_PPE_QOS_ENABLE
 	/*
 	 * Fill Qdisc rule
 	 */
-	if (is_return_dl_vp) {
+	if (is_return_wifi) {
 		/*
-		 * if dl vp is found in return, fill the qdisc rule in flow direction
+		 * if ppe-vp/ds is found in return, fill the qdisc rule in flow direction
 		 */
-		err = ecm_ppe_common_qdisc_rule_set(to_ifaces, to_ifaces_first, (uint32_t)pr->flow_qos_tag,
-				true, &pd4rc->qdisc_rule);
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(to_ifaces, to_ifaces_first, return_qdisc_iface_idx,
+					(uint32_t)pr->flow_qos_tag, true, true, &pd4rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in return direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
 
 		/*
 		 * If qdisc rule is set then add valid flag for qdisc info
 		 */
-		if (!err) {
-			pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_FLOW_HOST_QDISC_VALID;
-		}
+		pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_FLOW_WLAN_HOST_QDISC_VALID;
 	}
 
-	if (is_flow_dl_vp) {
+	if (is_flow_wifi) {
 		/*
-		 * if dl vp is found in flow, fill the qdisc rule in return direction
+		 * if ppe-vp/ds flow, fill the qdisc rule in return direction
 		 */
-		err = ecm_ppe_common_qdisc_rule_set(from_ifaces, from_ifaces_first, (uint32_t)pr->return_qos_tag,
-				false, &pd4rc->qdisc_rule);
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(from_ifaces, from_ifaces_first, flow_qdisc_iface_idx,
+					(uint32_t)pr->return_qos_tag, false, true, &pd4rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in flow direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
 
 		/*
-		 * If qdisc rule is set , add valid flag for qdisc info
+		 * If qdisc rule is set, add valid flag for qdisc info
 		 */
-		if (!err) {
-			pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_RETURN_HOST_QDISC_VALID;
+		pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_RETURN_WLAN_HOST_QDISC_VALID;
+	}
+
+#ifdef ECM_FRONT_END_PPE_HOST_QOS_ENABLE
+	/*
+	 * Configure Qdisc rule for host assisted qdisc processing in flow direction.
+	 */
+	if (is_flow_host_qos) {
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(from_ifaces, from_ifaces_first, flow_qdisc_iface_idx,
+					(uint32_t)pr->return_qos_tag, false, false, &pd4rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in flow direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
+
+		/*
+		 * Set the valid flag for reverse direction as its for egress qdisc.
+		 */
+		pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_RETURN_E2E_HOST_ASSIST_QDISC;
+	}
+
+	/*
+	 * Configure Qdisc rule for host assisted qdisc processing in return direction.
+	 */
+	if (is_return_host_qos) {
+		if (!ecm_ppe_common_set_host_assist_qdisc_rule(to_ifaces, to_ifaces_first, return_qdisc_iface_idx,
+					(uint32_t)pr->flow_qos_tag, true, false, &pd4rc->qdisc_rule)) {
+			DEBUG_WARN("%px: Failed to set qdisc rule in return direction\n", feci);
+			ecm_db_connection_interfaces_deref(from_ifaces, from_ifaces_first);
+			ecm_db_connection_interfaces_deref(to_ifaces, to_ifaces_first);
+			goto ported_accel_bad_rule;
+		}
+
+		/*
+		 * Set the valid flag for reverse direction as its for egress qdisc.
+		 */
+		pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_FLOW_E2E_HOST_ASSIST_QDISC;
+	}
+#endif
+#endif
+	/*
+	 * In case of unidirection acceleration, update only one flow first
+	 */
+	if (ci->unidir_accel_en) {
+		pd4rc->valid_flags |= PPE_DRV_V4_VALID_FLAG_UNIDIR_RULE;
+		if (ecm_db_connection_accel_sender_get(ci) == ECM_TRACKER_SENDER_TYPE_SRC) {
+			pd4rc->rule_dir.flow_accel = true;
+			feci->udp_flow_dir_accel = true;
+			pd4rc->rule_dir.return_accel = false;
+			feci->udp_return_dir_accel = false;
+		} else {
+			pd4rc->rule_dir.flow_accel = false;
+			feci->udp_flow_dir_accel = false;
+			pd4rc->rule_dir.return_accel = true;
+			feci->udp_return_dir_accel = true;
 		}
 	}
 
@@ -1877,6 +1968,19 @@ process_next_iface_return:
 	}
 
 	if (feci->fe_info.front_end_flags & ECM_FRONT_END_ENGINE_FLAG_PPE_VP) {
+		pd4rc->rule_flags |= PPE_DRV_V4_RULE_FLAG_VP_FLOW;
+	}
+
+	/*
+	 * Set VP_FLOW flag for WLAN flows when a Linux qdisc is configured
+	 * on the egress hierarchy and eventually DS flow takes PPE VP RX path
+	 * for Qdisc processing in host. This uses the tree_id field from edma
+	 * rx descriptor in VP path. Tunnel flows are currently not supported.
+	 */
+	if (pd4rc->valid_flags & (PPE_DRV_V4_VALID_FLAG_FLOW_WLAN_HOST_QDISC_VALID |
+					PPE_DRV_V4_VALID_FLAG_RETURN_WLAN_HOST_QDISC_VALID)) {
+		DEBUG_TRACE("%px: WiFi flow with qdisc, setting VP_FLOW for qdisc steering\n", feci);
+		pd4rc->rule_flags &= ~PPE_DRV_V4_RULE_FLAG_DS_FLOW;
 		pd4rc->rule_flags |= PPE_DRV_V4_RULE_FLAG_VP_FLOW;
 	}
 

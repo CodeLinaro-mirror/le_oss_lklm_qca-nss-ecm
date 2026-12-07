@@ -228,7 +228,7 @@ struct ecm_db_connection_instance {
 	int32_t interface_first[ECM_DB_OBJ_DIR_MAX];	/* The index of the first interface in the list */
 	bool interface_set[ECM_DB_OBJ_DIR_MAX];		/* True when a list has been set - even if there is NO list, it's still deliberately set that way. */
 
-#if defined(ECM_MULTICAST_ENABLE) || defined(ECM_ATH_MCAST_ENABLE)
+#ifdef ECM_MULTICAST_ENABLE
 	/*
 	 * Destination Multicast interfaces list
 	 */
@@ -344,6 +344,8 @@ struct ecm_db_connection_instance {
 #define ECM_DB_CONNECTION_FLAGS_TUNNEL_OUTER 0x8		/* Connection is for a tunnel connection outer */
 #define ECM_DB_CONNECTION_FLAGS_TUNNEL_FLOW 0x10		/* Connection is for a tunnel connection, either inner or outer tunnel */
 #define ECM_DB_CONNECTION_FLAGS_ESP_SPI_PASSTH 0x20		/* Connection is ESP SPI based pass-through */
+#define ECM_DB_CONNECTION_FLAGS_IPSEC_INNER_FLOW 0x40		/* Connection is an IPsec Inner flow (plain text, LAN-to-WAN, about to be encrypted). */
+#define ECM_DB_CONNECTION_FLAGS_IPSEC_OUTER_FLOW 0x80		/* Connection is an IPsec Outer flow (encrypted, WAN-to-LAN, about to be decrypted). */
 
 int _ecm_db_connection_count_get(void);
 
@@ -536,6 +538,11 @@ bool ecm_db_connection_defunct_5tuple_buffer(char *buf);
 
 bool ecm_db_connection_unidir_ready_for_accel(struct ecm_db_connection_instance *ci, ecm_tracker_sender_type_t sender);
 ecm_tracker_sender_type_t ecm_db_connection_accel_sender_get(struct ecm_db_connection_instance *ci);
+
+#ifdef ECM_INTERFACE_MAP_T_ENABLE
+struct ecm_db_connection_instance *ecm_db_connection_mapt_find_and_ref(ip_addr_t host1_addr, ip_addr_t host2_addr,
+		int protocol, int host1_port, int host2_port, struct net_device *in);
+#endif
 
 bool ecm_db_connection_init(struct dentry *dentry);
 void ecm_db_connection_exit(void);
